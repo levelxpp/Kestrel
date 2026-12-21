@@ -1,0 +1,270 @@
+#include "kestrel/partition.h"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <iostream>
+
+#include "kestrel/protocol.h"
+#include "kestrel/record_codec.h"
+
+namespace kestrel {
+namespace fs = std::filesystem;
+
+int64_t nowMillis() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+}
+
+namespace {
+
+bool parseBaseOffset(const std::string& stem, uint64_t& out) {
+    if (stem.size() != 20 || !std::all_of(stem.begin(), stem.end(), [](unsigned char c) { return std::isdigit(c); })) {
+        return false;
+    }
+    out = std::stoull(stem);
+    return true;
+}
+
+}  // namespace
+
+Partition::Partition(fs::path dir, PartitionConfig config) : dir_(std::move(dir)), cfg_(config) {
+    fs::create_directories(dir_);
+
+    std::vector<uint64_t> bases;
+    for (const auto& entry : fs::directory_iterator(dir_)) {
+        if (!entry.is_regular_file() || entry.path().extension() != ".log") continue;
+        uint64_t base = 0;
+        if (parseBaseOffset(entry.path().stem().string(), base)) bases.push_back(base);
+    }
+    std::sort(bases.begin(), bases.end());
+    if (bases.empty()) bases.push_back(0);
+
+    for (size_t i = 0; i < bases.size(); ++i) {
+        const bool isActive = (i + 1 == bases.size());
+        // Only the active segment can have a torn tail, so only it gets a full CRC scan.
+        segments_.push_back(std::make_shared<Segment>(dir_, bases[i], cfg_.indexIntervalBytes, isActive));
+        truncatedOnOpen_ += segments_.back()->truncatedBytes();
+    }
+    for (size_t i = 0; i + 1 < segments_.size(); ++i) {
+        if (segments_[i]->nextOffset() != segments_[i + 1]->baseOffset()) {
+            std::cerr << "warning: offset gap in " << dir_ << " between segments " << segments_[i]->baseOffset()
+                      << " and " << segments_[i + 1]->baseOffset() << "\n";
+        }
+    }
+    // Without replicas everything on disk is committed. A restarted follower starts at 0 and
+    // learns the real HW from the leader on its first fetch.
+    hw_ = cfg_.followerMode ? 0 : segments_.back()->nextOffset();
+}
+
+void Partition::rollIfNeeded() {
+    if (active().sizeBytes() < cfg_.segmentBytes) return;
+    active().flush();  // a rolled segment is immutable, so make it durable now
+    segments_.push_back(std::make_shared<Segment>(dir_, active().nextOffset(), cfg_.indexIntervalBytes, true));
+}
+
+void Partition::afterAppend(size_t count) {
+    unflushed_ += static_cast<uint32_t>(count);
+    if (cfg_.flushEveryMessages > 0 && unflushed_ >= cfg_.flushEveryMessages) {
+        active().flush();
+        unflushed_ = 0;
+    }
+    refreshHighWatermark(nowMillis());
+}
+
+uint64_t Partition::append(const std::vector<Record>& records, int64_t timestamp) {
+    if (records.empty()) throw KafkaError(ErrorCode::InvalidRequest, "empty batch");
+    std::lock_guard lock(mu_);
+    rollIfNeeded();
+    const uint64_t first = active().appendBatch(records, timestamp);
+    afterAppend(records.size());
+    return first;
+}
+
+size_t Partition::appendRaw(const uint8_t* data, size_t n) {
+    if (n == 0) return 0;
+    std::lock_guard lock(mu_);
+    rollIfNeeded();
+    const size_t count = active().appendRaw(data, n);
+    afterAppend(count);
+    return count;
+}
+
+size_t Partition::segmentIndexFor(uint64_t offset) const {
+    auto it = std::upper_bound(segments_.begin(), segments_.end(), offset,
+                               [](uint64_t off, const std::shared_ptr<Segment>& s) { return off < s->baseOffset(); });
+    return it == segments_.begin() ? 0 : static_cast<size_t>(it - segments_.begin()) - 1;
+}
+
+FetchSlice Partition::slice(uint64_t offset, size_t maxBytes, bool upToLogEnd, bool mustReturnOne) const {
+    std::lock_guard lock(mu_);
+    refreshHighWatermark(nowMillis());
+    FetchSlice s;
+    s.logStartOffset = segments_.front()->baseOffset();
+    s.logEndOffset = segments_.back()->nextOffset();
+    s.highWatermark = hw_;
+    if (offset < s.logStartOffset || offset > s.logEndOffset) {
+        throw KafkaError(ErrorCode::OffsetOutOfRange, "offset " + std::to_string(offset) + " not in [" +
+                                                          std::to_string(s.logStartOffset) + ", " +
+                                                          std::to_string(s.logEndOffset) + "]");
+    }
+    const uint64_t limit = upToLogEnd ? s.logEndOffset : s.highWatermark;
+    const auto& seg = segments_[segmentIndexFor(offset)];
+    s.range = seg->locate(offset, limit, maxBytes, mustReturnOne);
+    s.segment = seg;
+    return s;
+}
+
+std::vector<StoredRecord> Partition::read(uint64_t offset, size_t maxBytes) const {
+    std::vector<StoredRecord> out;
+    std::vector<uint8_t> buf;
+    size_t used = 0;
+    while (used < maxBytes) {
+        const FetchSlice s = slice(offset, maxBytes - used, true, out.empty());
+        if (s.range.empty()) break;
+        buf.clear();
+        s.segment->readRange(s.range, buf);
+        decodeRecords(buf.data(), buf.size(), out);
+        used += s.range.length;
+        offset = s.range.endOffset;
+    }
+    return out;
+}
+
+// ---------------- replication ----------------
+
+bool Partition::inSync(const ReplicaState& r, int64_t nowMs) const {
+    return nowMs - r.lastCaughtUpMs <= cfg_.replicaLagMs;
+}
+
+void Partition::recordReplicaFetch(uint32_t replicaId, uint64_t fetchOffset, int64_t nowMs) {
+    std::lock_guard lock(mu_);
+    const uint64_t leo = segments_.back()->nextOffset();
+    auto [it, inserted] = replicas_.try_emplace(replicaId);
+    ReplicaState& r = it->second;
+    r.logEnd = std::min(fetchOffset, leo);
+    // Same rule as Kafka: a follower counts as caught up if it now has everything the leader
+    // had when the follower made its *previous* fetch. Under steady load the follower is
+    // always slightly behind the current LEO, so comparing with the current LEO would kick
+    // every follower out of the ISR.
+    if (inserted ? fetchOffset >= leo : fetchOffset >= r.leaderEndAtLastFetch) r.lastCaughtUpMs = nowMs;
+    r.leaderEndAtLastFetch = leo;
+    refreshHighWatermark(nowMs);
+}
+
+size_t Partition::inSyncReplicaCount(int64_t nowMs) const {
+    std::lock_guard lock(mu_);
+    size_t n = 1;  // the leader
+    for (const auto& [id, r] : replicas_) n += inSync(r, nowMs) ? 1 : 0;
+    return n;
+}
+
+uint64_t Partition::computeHighWatermark(int64_t nowMs) const {
+    const uint64_t leo = segments_.back()->nextOffset();
+    if (cfg_.followerMode) return std::min(leaderHw_, leo);
+    uint64_t hw = leo;
+    for (const auto& [id, r] : replicas_) {
+        if (inSync(r, nowMs)) hw = std::min(hw, r.logEnd);
+    }
+    return hw;
+}
+
+void Partition::refreshHighWatermark(int64_t nowMs) const {
+    const uint64_t hw = computeHighWatermark(nowMs);
+    if (cfg_.followerMode) {
+        hw_ = hw;  // follower may be reset by the leader, so its HW can move backwards
+    } else if (hw > hw_) {
+        hw_ = hw;  // leader HW never decreases
+        hwChanged_.notify_all();
+    }
+}
+
+uint64_t Partition::highWatermark(int64_t nowMs) const {
+    std::lock_guard lock(mu_);
+    refreshHighWatermark(nowMs);
+    return hw_;
+}
+
+bool Partition::waitForHighWatermark(uint64_t target, int64_t timeoutMs) {
+    std::unique_lock lock(mu_);
+    const int64_t deadline = nowMillis() + timeoutMs;
+    while (true) {
+        const int64_t now = nowMillis();
+        // Re-evaluated on every wakeup so a follower that falls out of the ISR
+        // unblocks waiters once the lag timeout passes.
+        refreshHighWatermark(now);
+        if (hw_ >= target) return true;
+        if (now >= deadline) return false;
+        hwChanged_.wait_for(lock, std::chrono::milliseconds(std::min<int64_t>(deadline - now, 50)));
+    }
+}
+
+void Partition::setLeaderHighWatermark(uint64_t hw) {
+    std::lock_guard lock(mu_);
+    leaderHw_ = hw;
+    refreshHighWatermark(nowMillis());
+}
+
+void Partition::resetTo(uint64_t offset) {
+    std::lock_guard lock(mu_);
+    for (auto& seg : segments_) seg->removeFiles();
+    segments_.clear();
+    segments_.push_back(std::make_shared<Segment>(dir_, offset, cfg_.indexIntervalBytes, true));
+    unflushed_ = 0;
+    refreshHighWatermark(nowMillis());
+}
+
+// ---------------- retention ----------------
+
+size_t Partition::enforceRetention(int64_t retentionBytes, int64_t retentionMs, int64_t nowMs) {
+    std::lock_guard lock(mu_);
+    refreshHighWatermark(nowMs);  // the ISR may have shrunk since the last request
+    uint64_t total = 0;
+    for (const auto& s : segments_) total += s->sizeBytes();
+
+    size_t deleted = 0;
+    while (segments_.size() > 1) {  // never delete the active segment
+        const auto& oldest = segments_.front();
+        const bool tooBig =
+            retentionBytes >= 0 && total - oldest->sizeBytes() >= static_cast<uint64_t>(retentionBytes);
+        const bool tooOld = retentionMs >= 0 && oldest->maxTimestamp() < nowMs - retentionMs;
+        // Never delete data a consumer is not yet allowed to see.
+        const bool committed = oldest->nextOffset() <= hw_ || cfg_.followerMode;
+        if (!(tooBig || tooOld) || !committed) break;
+        total -= oldest->sizeBytes();
+        oldest->removeFiles();  // in-flight readers keep the open fd via shared_ptr
+        segments_.erase(segments_.begin());
+        ++deleted;
+    }
+    return deleted;
+}
+
+uint64_t Partition::logStartOffset() const {
+    std::lock_guard lock(mu_);
+    return segments_.front()->baseOffset();
+}
+
+uint64_t Partition::logEndOffset() const {
+    std::lock_guard lock(mu_);
+    return segments_.back()->nextOffset();
+}
+
+uint64_t Partition::sizeBytes() const {
+    std::lock_guard lock(mu_);
+    uint64_t total = 0;
+    for (const auto& s : segments_) total += s->sizeBytes();
+    return total;
+}
+
+size_t Partition::segmentCount() const {
+    std::lock_guard lock(mu_);
+    return segments_.size();
+}
+
+void Partition::flush() {
+    std::lock_guard lock(mu_);
+    active().flush();
+    unflushed_ = 0;
+}
+
+}  // namespace kestrel
