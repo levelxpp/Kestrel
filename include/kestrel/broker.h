@@ -113,6 +113,12 @@ public:
     ClusterStatus clusterStatus() const;
     bool isLeaderNow() const;
 
+    // Fault injection (tests, kestrel-failover --nemesis partition): drop all broker-to-broker
+    // traffic with these peers, in both directions, as if the network between us were cut.
+    // Clients can still reach this broker. Empty set = healed.
+    void setPartitionedFrom(std::set<uint32_t> peers);
+    bool cutOffFrom(uint32_t peerId) const;
+
 private:
     // ---- clustered mode (cluster.cpp) ----
     void loadClusterState();
@@ -148,6 +154,8 @@ private:
     std::thread electionThread_;
     std::mutex peerClientsMu_;
     std::map<uint32_t, std::unique_ptr<Client>> peerClients_;  // heartbeat connections
+    mutable std::mutex nemesisMu_;
+    std::set<uint32_t> cutOff_;
 
     void retentionLoop();
     void replicaLoop();

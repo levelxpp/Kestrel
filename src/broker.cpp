@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <iostream>
 #include <map>
+#include <thread>
 
 #include "kestrel/bytes.h"
 #include "kestrel/client.h"
@@ -173,6 +174,14 @@ void Broker::replicaLoop() {
                 reportedDown = false;
                 lastMetadataMs = 0;
             }
+            if (cfg_.clustered()) {
+                uint32_t lid;
+                {
+                    std::lock_guard lock(clusterMu_);
+                    lid = leaderId_;
+                }
+                if (cutOffFrom(lid)) throw std::runtime_error("network partition (injected)");
+            }
             if (!synced) {
                 // New leader: cut any divergent tail before fetching (leader-epoch truncation).
                 if (!syncWithLeader(*leader, curEpoch)) continue;
@@ -243,6 +252,7 @@ void Broker::replicaLoop() {
                 if (res.error != ErrorCode::None) continue;  // e.g. topic still being created
                 if (!res.bytes.empty()) {
                     part.appendRaw(res.bytes.data(), res.bytes.size());
+                    part.applyProducerEntries(res.producers);
                     progressed = true;
                 }
                 part.setLeaderHighWatermark(res.highWatermark);
@@ -289,6 +299,7 @@ std::vector<uint8_t> Broker::handle(const std::vector<uint8_t>& request) {
 
 void Broker::handleReplicaFetch(ByteReader& r, Response& out) {
     const uint32_t replicaId = r.u32();
+    if (cfg_.clustered() && cutOffFrom(replicaId)) throw std::runtime_error("network partition (injected)");
     const uint64_t reqEpoch = r.u64();
     const bool peerCatchUp = (r.u8() & kReplicaFetchPeerCatchUp) != 0;
     if (!peerCatchUp) {
@@ -358,6 +369,16 @@ void Broker::handleReplicaFetch(ByteReader& r, Response& out) {
                 body.w().u64(s.logStartOffset);
                 body.w().u32(static_cast<uint32_t>(s.range.length));
                 body.file(s.segment, s.range.position, s.range.length);
+                // Producer state for the records in this chunk, so followers can deduplicate too.
+                const auto prods = s.range.empty() ? std::vector<Partition::ProducerEntry>{}
+                                                   : part.producerEntriesIn(s.range.firstOffset, s.range.endOffset);
+                body.w().u32(static_cast<uint32_t>(prods.size()));
+                for (const auto& pe : prods) {
+                    body.w().u64(pe.producerId);
+                    body.w().u32(pe.sequence);
+                    body.w().u64(pe.baseOffset);
+                    body.w().u64(pe.lastOffset);
+                }
                 total += s.range.length;
                 // New records, or a HW the follower hasn't seen yet (its consumers are waiting
                 // for it), both end the long-poll.
@@ -367,6 +388,7 @@ void Broker::handleReplicaFetch(ByteReader& r, Response& out) {
                 body.w().u64(0);
                 body.w().u64(0);
                 body.w().u32(0);
+                body.w().u32(0);  // no producer entries
                 anyData = true;  // report errors right away
             }
         }
@@ -414,7 +436,15 @@ Response Broker::handleRequest(std::vector<uint8_t>&& request) {
                 requireLeader();
                 const std::string topic = r.str();
                 const uint32_t partitions = r.u32();
-                logs_.createTopic(topic, partitions);
+                try {
+                    logs_.createTopic(topic, partitions);
+                } catch (const KafkaError& e) {
+                    // Clustered: a retry of a create that timed out below waits for replication again.
+                    if (!cfg_.clustered() || e.code() != ErrorCode::TopicExists ||
+                        logs_.partitionCount(topic) != partitions) {
+                        throw;
+                    }
+                }
                 if (cfg_.clustered()) {
                     uint64_t e;
                     {
@@ -430,11 +460,25 @@ Response Broker::handleRequest(std::vector<uint8_t>&& request) {
                     std::lock_guard lock(knownReplicasMu_);
                     const int64_t now = nowMillis();
                     for (uint32_t p = 0; p < partitions; ++p) {
-                        for (uint32_t id : knownReplicas_) logs_.partition(topic, p).recordReplicaFetch(id, 0, now);
+                        for (uint32_t id : knownReplicas_) logs_.partition(topic, p).recordReplicaFetch(id, 0, now, true);
                     }
                 }
                 ++topicSeq_;
                 notifyNewData();  // ends followers' long-polls so they pick up the new topic now
+                if (cfg_.clustered() && cfg_.minInsyncReplicas > 1) {
+                    // Like acks=all for metadata: answer only once enough followers have the topic,
+                    // so a leader change cannot lose a topic the client was told exists.
+                    const int64_t deadline = nowMillis() + cfg_.ackTimeoutMs;
+                    for (uint32_t p = 0; p < partitions; ++p) {
+                        Partition& part = logs_.partition(topic, p);
+                        while (part.replicasThatFetched() + 1 < cfg_.minInsyncReplicas) {
+                            if (nowMillis() > deadline || !isLeaderNow() || !running_) {
+                                throw KafkaError(ErrorCode::RequestTimedOut, "topic not yet on enough replicas");
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        }
+                    }
+                }
                 break;
             }
             case ApiKey::Produce: {
@@ -457,6 +501,17 @@ Response Broker::handleRequest(std::vector<uint8_t>&& request) {
                     }
                     records.push_back(std::move(rec));
                 }
+                // Optional idempotent-producer fields (older clients simply omit them).
+                const bool idempotent = r.remaining() >= 12;
+                uint64_t producerId = 0;
+                uint32_t sequence = 0;
+                if (idempotent) {
+                    producerId = r.u64();
+                    sequence = r.u32();
+                    if (requested < 0) {
+                        throw KafkaError(ErrorCode::InvalidRequest, "idempotent produce needs an explicit partition");
+                    }
+                }
 
                 const uint32_t n = logs_.partitionCount(topic);
                 uint32_t p;
@@ -478,7 +533,13 @@ Response Broker::handleRequest(std::vector<uint8_t>&& request) {
                                                                            std::to_string(cfg_.minInsyncReplicas));
                     }
                 }
-                const uint64_t base = part.append(records, nowMillis());
+                uint64_t base;
+                if (idempotent) {
+                    const auto res = part.appendIdempotent(producerId, sequence, records, nowMillis());
+                    base = res.baseOffset;  // a duplicate still waits below until it is committed
+                } else {
+                    base = part.append(records, nowMillis());
+                }
                 notifyNewData();
                 if (all && !part.waitForHighWatermark(base + records.size(), cfg_.ackTimeoutMs,
                                                       [this] { return running_.load() && isLeaderNow(); })) {

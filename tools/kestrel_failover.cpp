@@ -6,6 +6,10 @@
 // final log and that all replicas converged to the same log.
 //
 //   kestrel-failover [--kills 10] [--interval-ms 2500] [--heartbeat-ms 100] [--election-ms 600]
+//                    [--nemesis kill|partition]
+//
+// --nemesis partition: instead of killing the leader, cut it off from the other brokers for
+// 3 s (clients can still reach it), then heal the network.
 
 #include <unistd.h>
 
@@ -35,6 +39,7 @@ int main(int argc, char** argv) {
     const int intervalMs = static_cast<int>(args.getInt("interval-ms", 2500));
     const int64_t hbMs = args.getInt("heartbeat-ms", 100);
     const int64_t electionMs = args.getInt("election-ms", 600);
+    const bool partition = args.get("nemesis", "kill") == "partition";
     const size_t n = 3;
 
     const auto root = std::filesystem::temp_directory_path() / ("kestrel-failover-" + std::to_string(::getpid()));
@@ -110,8 +115,18 @@ int main(int argc, char** argv) {
             continue;
         }
         const auto killAt = Clock::now();
-        brokers[static_cast<size_t>(l)]->stop();
-        brokers[static_cast<size_t>(l)].reset();
+        if (partition) {
+            std::set<uint32_t> others;
+            for (size_t j = 0; j < n; ++j) {
+                if (j == static_cast<size_t>(l)) continue;
+                others.insert(static_cast<uint32_t>(j + 1));
+                brokers[j]->setPartitionedFrom({static_cast<uint32_t>(l + 1)});
+            }
+            brokers[static_cast<size_t>(l)]->setPartitionedFrom(others);
+        } else {
+            brokers[static_cast<size_t>(l)]->stop();
+            brokers[static_cast<size_t>(l)].reset();
+        }
         // Wait for the first acknowledged write after the kill.
         Clock::time_point firstAck{};
         while (firstAck == Clock::time_point{}) {
@@ -132,11 +147,16 @@ int main(int argc, char** argv) {
         }
         const double gap = std::chrono::duration<double, std::milli>(firstAck - killAt).count();
         gaps.push_back(gap);
-        std::cout << "kill " << (k + 1) << ": broker " << (l + 1) << " killed, writes resumed after " << gap
-                  << " ms" << std::endl;
-        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-        brokers[static_cast<size_t>(l)] = std::make_unique<Broker>(config(static_cast<size_t>(l)));
-        brokers[static_cast<size_t>(l)]->start();
+        std::cout << (partition ? "partition " : "kill ") << (k + 1) << ": broker " << (l + 1)
+                  << (partition ? " cut off" : " killed") << ", writes resumed after " << gap << " ms" << std::endl;
+        if (partition) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(3000) - (Clock::now() - killAt));
+            for (auto& b : brokers) b->setPartitionedFrom({});
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+            brokers[static_cast<size_t>(l)] = std::make_unique<Broker>(config(static_cast<size_t>(l)));
+            brokers[static_cast<size_t>(l)]->start();
+        }
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(1500));
     stop = true;
@@ -168,7 +188,7 @@ int main(int argc, char** argv) {
     auto pct = [&](double q) { return gaps[std::min(gaps.size() - 1, static_cast<size_t>(q * (gaps.size() - 1) + 0.5))]; };
     double sum = 0;
     for (double g : gaps) sum += g;
-    std::cout << "\nleader kills:          " << gaps.size() << "\n"
+    std::cout << (partition ? "\nleader partitions:     " : "\nleader kills:          ") << gaps.size() << "\n"
               << "write unavailability:  median " << pct(0.5) << " ms, mean " << sum / gaps.size() << " ms, max "
               << gaps.back() << " ms\n"
               << "acknowledged writes:   " << acked.size() << " (calls that gave up: " << failedCalls << ")\n"

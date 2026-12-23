@@ -17,11 +17,16 @@ beyond the standard library and Linux system calls.
 - **Automatic leader election** (`--peers`): a Raft-style protocol with persisted epochs and
   votes, randomised election timeouts, heartbeats, check-quorum, leader stickiness, epoch
   fencing and leader-epoch based truncation of a returning ex-leader's divergent tail.
-  Measured: **0 acknowledged writes lost over 20 leader kills**, writes resume in **~1 s median**
+  Measured: **0 acknowledged writes lost over 20 leader kills and 20 leader partitions**,
+  writes resume in **~1 s median**
+- **Idempotent producer**: (producer id, sequence) per batch; a retry after a timeout or a
+  failover returns the original offset instead of writing twice (**0 duplicates**, was 14)
+- **Fault injection**: brokers can be cut off from each other (`setPartitionedFrom`), used by a
+  Jepsen-style randomized partition test and by `kestrel-failover --nemesis partition`
 - **Retention** by size and by age, safe for in-flight reads
 - **Consumer groups**: committed offsets persisted atomically
-- Client library (incl. a failover-aware `ClusterClient`), CLI tools, benchmarks, and
-  **43 tests** (clean under ASan, UBSan and TSan)
+- Client library (incl. a failover-aware, idempotent `ClusterClient`), CLI tools, benchmarks,
+  and **46 tests** (clean under ASan, UBSan and TSan)
 
 ```
  Producers / Consumers                    LEADER (broker 0)                         FOLLOWER (broker 1)
@@ -204,21 +209,41 @@ Start every broker with the others as `--peers`; no broker is configured as lead
 - **New leader HW.** The replicas that voted are seeded as in sync at the old HW, so the HW does
   not jump ahead of them and `acks=all` does not wait for brokers that are down.
 - **Clients.** `LeaderInfo` tells any broker's view of the leader; `ClusterClient` retries
-  `NotLeader`, `FencedLeaderEpoch`, timeouts and dead connections on the new leader. A produce
-  retried after a timeout may be stored twice (at-least-once).
+  `NotLeader`, `FencedLeaderEpoch`, timeouts and dead connections on the new leader.
+- **Topics are committed too.** In clustered mode `CreateTopic` answers only once enough
+  followers (`min.insync - 1`) have fetched the new partitions, and a voter refuses a candidate
+  that lacks one of its partitions, so a leader change cannot lose a topic.
+
+### Idempotent producer
+
+`ClusterClient` gives every batch a `(producerId, sequence)` per partition and resends the same
+pair on every retry. The leader keeps the last batch of each producer per partition: a repeat
+of it returns the original offset without writing, a gap is refused with `OutOfOrderSequence`.
+The leader sends these entries to followers along with the records they fetch (in the
+`ReplicaFetch` response), so a new leader keeps recognising retries after a failover. The table
+is snapshotted to disk at most once a second and on clean shutdown; on an unknown outcome the
+client switches to a new producer id (like Kafka's producer epoch bump).
+
+### Network partitions (Jepsen-style)
+
+`Broker::setPartitionedFrom(ids)` drops all broker-to-broker traffic with those peers in both
+directions, while clients can still reach the broker: the classic "minority leader" situation.
+`cluster_survives_random_network_partitions` isolates the leader or a random follower six times
+while a client writes with `acks=all`, then checks that every acknowledged write is present
+exactly once and that all replicas hold identical logs.
 
 **Failover benchmark** (`kestrel-failover`, 3 brokers on one 2-vCPU VM, defaults T = 600 ms,
-heartbeat 100 ms, `acks=all`, `min.insync=2`): a producer writes continuously while the leader
-is killed 20 times (and restarted 1 s later each time).
+heartbeat 100 ms, `acks=all`, `min.insync=2`, idempotent producer): a producer writes
+continuously while the leader is killed 20 times (restarted 1 s later), or, with
+`--nemesis partition`, cut off from the other brokers for 3 s 20 times.
 
-| Metric | Result |
-|---|---|
-| Leader kills | 20 |
-| Time from kill to next acknowledged write | median ~0.98 s, max ~1.2 s |
-| Acknowledged writes | ~460,000 |
-| Acknowledged writes lost | **0** |
-| Duplicates from client retries | 14 |
-| Replicas converged to identical logs | yes |
+| Metric | 20 leader kills | 20 leader partitions |
+|---|---|---|
+| Time to next acknowledged write | median ~0.9 s, max ~1.1 s | median ~1.0 s, max ~1.8 s |
+| Acknowledged writes | ~485,000 | ~656,000 |
+| Acknowledged writes lost | **0** | **0** |
+| Duplicates from client retries | **0** | **0** |
+| Replicas converged to identical logs | yes | yes |
 
 ## Benchmarks
 
@@ -253,7 +278,7 @@ thread-per-connection version (~2.6M msgs/s with 4 clients), but it serves 1,000
 with a fixed number of threads, and zero-copy fetch doubled consume throughput.
 Numbers vary by machine; run `kestrel-bench` on yours.
 
-## Tests (`tests/`, 43 tests)
+## Tests (`tests/`, 46 tests)
 
 - **Protocol**: encoding, round-trips, truncated input, CRC-32 and FNV-1a check values.
 - **Storage**: append/read, sparse-index lookups, `maxBytes`, segment rolling, cross-segment
@@ -269,7 +294,8 @@ Numbers vary by machine; run `kestrel-bench` on yours.
 - **Leader election**: exactly one agreed leader, failover with no acknowledged write lost and
   the client finding the new leader, a returning ex-leader truncating its divergent tail, a
   leader without quorum refusing writes, epochs surviving restarts, repeated leader kills with
-  all replicas converging.
+  all replicas converging, idempotent retries recognised across a failover, a new topic
+  surviving the immediate loss of its leader, random network partitions (Jepsen-style).
 - **End to end**: full produce/fetch/commit flow and error codes, key partitioning, 8 concurrent
   producers (dense offsets, per-producer order), restart durability, malformed requests.
 
@@ -278,6 +304,9 @@ Numbers vary by machine; run `kestrel-bench` on yours.
 - In static mode (`--leader`) failover is manual; use `--peers` for automatic election.
 - One leader per cluster: all partitions are led by the same broker.
 - Cluster membership is static (no adding/removing brokers at runtime).
+- Producer state is snapshotted once a second: after a crash (not a clean stop), a retry of a
+  batch written in the last second before the crash can be stored twice.
+- Partition tests inject faults inside one process; they have not been run across machines.
 - Consumer-group offsets are not replicated.
 - A restarted leader assumes everything on disk is committed (the HW is not persisted).
 - One in-flight request per connection; a long-poll occupies a worker thread.

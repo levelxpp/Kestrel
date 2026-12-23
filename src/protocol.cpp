@@ -17,6 +17,8 @@ const char* errorName(ErrorCode code) {
         case ErrorCode::NotEnoughReplicas: return "NotEnoughReplicas";
         case ErrorCode::RequestTimedOut: return "RequestTimedOut";
         case ErrorCode::Internal: return "Internal";
+        case ErrorCode::OutOfOrderSequence:
+            return "OutOfOrderSequence";
         case ErrorCode::FencedLeaderEpoch:
             return "FencedLeaderEpoch";
     }

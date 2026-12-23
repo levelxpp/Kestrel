@@ -18,7 +18,10 @@ namespace kestrel {
 enum class ApiKey : uint16_t {
     CreateTopic = 1,   // str topic, u32 partitions                          -> (empty)
     Produce = 2,       // str topic, i32 partition(-1=auto), i16 acks(1 | -1=all), u32 n,
-                       //   n x {bytes key, bytes value}                     -> u32 partition, u64 baseOffset
+                       //   n x {bytes key, bytes value} [, u64 producerId, u32 sequence]
+                       //                                                    -> u32 partition, u64 baseOffset
+                       //   With a producer id (idempotent producer, explicit partition required) a
+                       //   retried batch (same sequence) returns its original offset, unwritten.
     Fetch = 3,         // str topic, u32 partition, u64 offset, u32 maxBytes
                        //   -> u64 highWatermark, u64 logStartOffset, u32 nBytes, <raw records>
                        //   Raw records use the on-disk format (record_codec.h), so the broker
@@ -30,7 +33,8 @@ enum class ApiKey : uint16_t {
     ReplicaFetch = 8,  // u32 replicaId, u64 epoch, u8 flags, u32 maxWaitMs, u32 maxBytesPerPartition,
                        //   u32 n, n x {str topic, u32 partition, u64 offset, u64 knownHighWatermark}
                        //   -> u32 n, n x {str topic, u32 partition, u16 error, u64 highWatermark,
-                       //                  u64 logStartOffset, u32 nBytes, <raw records>}
+                       //                  u64 logStartOffset, u32 nBytes, <raw records>,
+                       //                  u32 m, m x {u64 producerId, u32 seq, u64 base, u64 last}}
                        //   One request covers every partition a follower replicates, reads up to
                        //   the log end (not the HW), and long-polls: if no partition has new data
                        //   and no HW moved past what the follower knows, the leader holds the
@@ -70,6 +74,7 @@ enum class ErrorCode : uint16_t {
     NotEnoughReplicas = 10,  // acks=all but fewer than min.insync.replicas are in sync
     RequestTimedOut = 11,    // acks=all and replicas did not confirm in time (data IS on the leader)
     FencedLeaderEpoch = 12,  // request carried an older/newer leader epoch than this broker's
+    OutOfOrderSequence = 13, // idempotent producer skipped or repeated an old sequence number
     Internal = 99,
 };
 

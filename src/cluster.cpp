@@ -82,6 +82,16 @@ ClusterStatus Broker::clusterStatus() const {
     return s;
 }
 
+void Broker::setPartitionedFrom(std::set<uint32_t> peers) {
+    std::lock_guard lock(nemesisMu_);
+    cutOff_ = std::move(peers);
+}
+
+bool Broker::cutOffFrom(uint32_t peerId) const {
+    std::lock_guard lock(nemesisMu_);
+    return cutOff_.count(peerId) != 0;
+}
+
 bool Broker::isLeaderNow() const { return cfg_.clustered() ? leaderFlag_.load() : !cfg_.isFollower(); }
 bool Broker::followerNow() const { return !isLeaderNow(); }
 
@@ -185,6 +195,7 @@ void Broker::sendHeartbeats() {
     std::vector<std::future<int64_t>> futs;  // peer epoch, or -1 if unreachable
     for (const auto& peer : cfg_.peers) {
         futs.push_back(std::async(std::launch::async, [this, peer, epoch]() -> int64_t {
+            if (cutOffFrom(peer.id)) return -1;
             std::unique_ptr<Client> c;
             {
                 std::lock_guard lock(peerClientsMu_);
@@ -227,6 +238,7 @@ void Broker::catchUpFromPeers() {
     const int64_t deadline = nowMillis() + cfg_.electionTimeoutMs;
     for (const auto& peer : cfg_.peers) {
         if (!running_ || nowMillis() > deadline) break;
+        if (cutOffFrom(peer.id)) continue;
         try {
             Client c(peer.host, peer.port, static_cast<int>(cfg_.electionTimeoutMs));
             const LeaderInfoResult info = c.leaderInfo();
@@ -250,7 +262,9 @@ void Broker::catchUpFromPeers() {
                 size_t copied = 0;
                 for (const auto& r : res) {
                     if (r.error != ErrorCode::None || r.bytes.empty()) continue;
-                    copied += logs_.partition(r.topic, r.partition).appendRaw(r.bytes.data(), r.bytes.size());
+                    Partition& part = logs_.partition(r.topic, r.partition);
+                    copied += part.appendRaw(r.bytes.data(), r.bytes.size());
+                    part.applyProducerEntries(r.producers);
                 }
                 if (copied == 0) break;
             }
@@ -280,6 +294,7 @@ void Broker::runElection() {
     std::vector<std::future<VoteResult>> futs;
     for (const auto& peer : cfg_.peers) {
         futs.push_back(std::async(std::launch::async, [this, peer, epoch, lastEpoch, &ends]() {
+            if (cutOffFrom(peer.id)) return VoteResult{};
             try {
                 Client c(peer.host, peer.port, static_cast<int>(cfg_.electionTimeoutMs / 2 + 50));
                 return c.vote(cfg_.brokerId, epoch, lastEpoch, ends);
@@ -362,6 +377,7 @@ void Broker::handleVote(ByteReader& r, ByteWriter& w) {
         ends[{std::move(t), p}] = r.u64();
     }
 
+    if (cutOffFrom(candidate)) throw std::runtime_error("network partition (injected)");
     std::lock_guard lock(clusterMu_);
     const int64_t now = nowMillis();
     // Leader stickiness: while we hear from a live leader (or are one with a quorum), ignore
@@ -377,7 +393,8 @@ void Broker::handleVote(ByteReader& r, ByteWriter& w) {
             upToDate = true;
             for (const auto& e : localLogEnds()) {
                 auto it = ends.find({e.topic, e.partition});
-                if (e.logEnd > (it == ends.end() ? 0 : it->second)) {
+                // A candidate that lacks one of our partitions (even an empty one) would lose a topic.
+                if (it == ends.end() || e.logEnd > it->second) {
                     upToDate = false;
                     break;
                 }
@@ -399,6 +416,7 @@ void Broker::handleHeartbeat(ByteReader& r, ByteWriter& w) {
     const uint64_t epoch = r.u64();
     std::string host = r.str();
     const uint16_t port = r.u16();
+    if (cutOffFrom(leaderId)) throw std::runtime_error("network partition (injected)");
     std::lock_guard lock(clusterMu_);
     if (epoch >= epoch_ && leaderId != cfg_.brokerId) {
         if (epoch > epoch_ || role_ != Role::Follower) stepDown(epoch);

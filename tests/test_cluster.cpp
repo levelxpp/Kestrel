@@ -8,6 +8,10 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <atomic>
+#include <map>
+#include <mutex>
+#include <random>
 #include <thread>
 
 #include "kestrel/broker.h"
@@ -271,4 +275,114 @@ TEST(cluster_survives_repeated_leader_kills) {
     for (size_t i = 0; i < 3; ++i) {
         CHECK(eventually([&] { return valuesOf(*c.brokers[i], "t", 0) == valuesOf(*c.brokers[l], "t", 0); }));
     }
+}
+
+namespace {
+// Cuts broker i off from every other broker (both directions); clients can still reach it.
+void isolate(TestCluster& c, size_t i) {
+    std::set<uint32_t> others;
+    for (size_t j = 0; j < c.brokers.size(); ++j) {
+        if (j == i) continue;
+        others.insert(static_cast<uint32_t>(j + 1));
+        c.brokers[j]->setPartitionedFrom({static_cast<uint32_t>(i + 1)});
+    }
+    c.brokers[i]->setPartitionedFrom(others);
+}
+void heal(TestCluster& c) {
+    for (auto& b : c.brokers)
+        if (b) b->setPartitionedFrom({});
+}
+}  // namespace
+
+TEST(cluster_idempotent_producer_never_duplicates_retries) {
+    TestCluster c(3);
+    CHECK(c.waitForLeader() >= 0);
+    ClusterClient client(c.endpoints(), 2000, 15000);
+    client.createTopic("t", 1);
+    Client direct("127.0.0.1", c.ports[static_cast<size_t>(c.agreedLeader())]);
+    const auto first = direct.produceIdempotent("t", 0, {rec("x")}, kAcksAll, 42, 0);
+    const auto again = direct.produceIdempotent("t", 0, {rec("x")}, kAcksAll, 42, 0);  // a retry
+    CHECK_EQ(again.baseOffset, first.baseOffset);
+    bool outOfOrder = false;
+    try {
+        direct.produceIdempotent("t", 0, {rec("y")}, kAcksAll, 42, 5);  // skips sequences
+    } catch (const KafkaError& e) {
+        outOfOrder = e.code() == ErrorCode::OutOfOrderSequence;
+    }
+    CHECK(outOfOrder);
+    direct.produceIdempotent("t", 0, {rec("y")}, kAcksAll, 42, 1);
+    // The producer state reaches the followers: after a failover the retry is still recognised.
+    const int l = c.agreedLeader();
+    for (size_t i = 0; i < 3; ++i) {
+        CHECK(eventually([&] { return c.brokers[i]->logs().partition("t", 0).logEndOffset() == 2; }));
+    }
+    c.stop(static_cast<size_t>(l));
+    const int nl = c.waitForLeader();
+    CHECK(nl >= 0);
+    Client fresh("127.0.0.1", c.ports[static_cast<size_t>(nl)]);
+    const auto retried = fresh.produceIdempotent("t", 0, {rec("y")}, kAcksAll, 42, 1);
+    CHECK_EQ(retried.baseOffset, static_cast<uint64_t>(1));
+    CHECK_EQ(valuesOf(*c.brokers[nl], "t", 0).size(), static_cast<size_t>(2));
+}
+
+TEST(cluster_topic_survives_immediate_leader_loss) {
+    TestCluster c(3);
+    const int l = c.waitForLeader();
+    CHECK(l >= 0);
+    Client direct("127.0.0.1", c.ports[static_cast<size_t>(l)]);
+    direct.createTopic("fresh", 2);  // returns only once followers have it
+    c.stop(static_cast<size_t>(l));
+    const int nl = c.waitForLeader();
+    CHECK(nl >= 0);
+    CHECK_EQ(c.brokers[nl]->logs().partitionCount("fresh"), 2u);
+}
+
+// Jepsen-style: random network partitions (leader isolated, a follower isolated, healed) while a
+// client writes with acks=all. Afterwards every acknowledged write must be present exactly once
+// and every replica must hold the same log.
+TEST(cluster_survives_random_network_partitions) {
+    TestCluster c(3);
+    CHECK(c.waitForLeader() >= 0);
+    ClusterClient setup(c.endpoints(), 2000, 15000);
+    setup.createTopic("jepsen", 2);
+    std::atomic<bool> stop{false};
+    std::mutex mu;
+    std::set<std::string> acked;
+    std::thread writer([&] {
+        ClusterClient client(c.endpoints(), 1500, 20000);
+        for (int i = 0; !stop; ++i) {
+            const std::string v = "w" + std::to_string(i);
+            try {
+                client.produce("jepsen", i % 2, {rec(v)}, kAcksAll);
+                std::lock_guard lock(mu);
+                acked.insert(v);
+            } catch (const std::exception&) {
+            }
+        }
+    });
+    std::mt19937 rng(1234);
+    for (int round = 0; round < 6; ++round) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        const int l = c.agreedLeader();
+        const size_t victim = (round % 2 == 0 && l >= 0) ? static_cast<size_t>(l) : rng() % 3;
+        isolate(c, victim);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        heal(c);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    stop = true;
+    writer.join();
+    const int l = c.waitForLeader();
+    CHECK(l >= 0);
+    std::map<std::string, int> count;
+    for (uint32_t p = 0; p < 2; ++p) {
+        CHECK(eventually([&] {
+            for (size_t i = 0; i < 3; ++i)
+                if (valuesOf(*c.brokers[i], "jepsen", p) != valuesOf(*c.brokers[l], "jepsen", p)) return false;
+            return true;
+        }));
+        for (const auto& v : valuesOf(*c.brokers[l], "jepsen", p)) ++count[v];
+    }
+    CHECK(acked.size() > 100);
+    for (const auto& v : acked) CHECK_EQ(count[v], 1);  // not lost, not duplicated
 }

@@ -3,6 +3,7 @@
 // Not thread-safe: use one Client per thread. Errors are thrown as KafkaError.
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -12,6 +13,7 @@
 #include "kestrel/bytes.h"
 #include "kestrel/fd.h"
 #include "kestrel/protocol.h"
+#include "kestrel/partition.h"
 #include "kestrel/record.h"
 
 namespace kestrel {
@@ -47,6 +49,7 @@ struct ReplicaFetchResult {
     uint64_t highWatermark = 0;
     uint64_t logStartOffset = 0;
     std::vector<uint8_t> bytes;  // records in on-disk format
+    std::vector<Partition::ProducerEntry> producers;
 };
 
 struct LeaderInfoResult {
@@ -91,6 +94,10 @@ public:
     // acks = kAcksLeader (1) or kAcksAll (-1).
     ProduceResult produce(const std::string& topic, int32_t partition, const std::vector<Record>& records,
                           int16_t acks = kAcksLeader);
+    // Idempotent produce: (producerId, sequence) identifies the batch; resending it returns the
+    // original offset instead of writing it again. partition must be explicit.
+    ProduceResult produceIdempotent(const std::string& topic, uint32_t partition, const std::vector<Record>& records,
+                                    int16_t acks, uint64_t producerId, uint32_t sequence);
     // Records are CRC-checked on arrival, end to end from the producer's broker to here.
     FetchResult fetch(const std::string& topic, uint32_t partition, uint64_t offset, uint32_t maxBytes = 1 << 20);
     // Used by followers: one long-polling request for many partitions.
@@ -128,8 +135,13 @@ public:
                   int retryDeadlineMs = 15000);
 
     void createTopic(const std::string& topic, uint32_t partitions);
+    // With idempotence on (the default) every batch gets a sequence number per partition and
+    // retries reuse it, so a retry after a timeout or a failover is never written twice. A
+    // partition of -1 is resolved client-side (key hash, or round-robin) to make that possible.
     ProduceResult produce(const std::string& topic, int32_t partition, const std::vector<Record>& records,
                           int16_t acks = kAcksAll);
+    void setIdempotent(bool on) { idempotent_ = on; }
+    uint64_t producerId() const { return producerId_; }
     FetchResult fetch(const std::string& topic, uint32_t partition, uint64_t offset, uint32_t maxBytes = 1 << 20);
     OffsetsInfo listOffsets(const std::string& topic, uint32_t partition);
     uint32_t leaderId() const { return leaderId_; }
@@ -146,6 +158,11 @@ private:
     std::unique_ptr<Client> leader_;
     uint32_t leaderId_ = kNoLeader;
     uint64_t leaderChanges_ = 0;
+    bool idempotent_ = true;
+    uint64_t producerId_ = 0;
+    std::map<std::pair<std::string, uint32_t>, uint32_t> nextSeq_;
+    std::map<std::string, uint32_t> partitionCounts_;
+    uint64_t roundRobin_ = 0;
 };
 
 }  // namespace kestrel

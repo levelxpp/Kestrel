@@ -59,8 +59,10 @@ public:
 
     // ---- replication ----
     // Leader side: a follower fetched from `fetchOffset`, so it has every record below it.
-    void recordReplicaFetch(uint32_t replicaId, uint64_t fetchOffset, int64_t nowMs);
+    // seedOnly: a new partition starts with known followers in its ISR, before they have fetched it.
+    void recordReplicaFetch(uint32_t replicaId, uint64_t fetchOffset, int64_t nowMs, bool seedOnly = false);
     size_t inSyncReplicaCount(int64_t nowMs) const;  // includes the leader itself
+    size_t replicasThatFetched() const;               // followers that know this partition exists
     uint64_t highWatermark(int64_t nowMs) const;
     // Blocks until HW >= target (acks=all). Returns false on timeout, or as soon as
     // `keepWaiting` returns false (broker shutting down, or no longer the leader).
@@ -91,6 +93,28 @@ public:
     void replaceEpochs(std::vector<EpochEntry> entries);  // follower: adopt the leader's cache
     uint64_t lastEpoch() const;                         // 0 = none
 
+    // ---- idempotent producers ----
+    // Last batch per producer id: retries of it are answered with its original offset instead
+    // of being written twice. Followers receive the entries with the records they fetch, so a
+    // new leader keeps deduplicating after a failover.
+    struct ProducerEntry {
+        uint64_t producerId = 0;
+        uint32_t sequence = 0;
+        uint64_t baseOffset = 0;
+        uint64_t lastOffset = 0;
+    };
+    struct IdempotentAppend {
+        uint64_t baseOffset = 0;
+        bool duplicate = false;
+    };
+    // Throws KafkaError(OutOfOrderSequence) if `sequence` skips ahead or goes back further than
+    // the last batch.
+    IdempotentAppend appendIdempotent(uint64_t producerId, uint32_t sequence, const std::vector<Record>& records,
+                                      int64_t timestamp);
+    std::vector<ProducerEntry> producerEntriesIn(uint64_t fromOffset, uint64_t toOffset) const;
+    void applyProducerEntries(const std::vector<ProducerEntry>& entries);
+    size_t producerCount() const;
+
     // ---- retention ----
     // Deletes the oldest inactive segments while the partition is larger than retentionBytes
     // or a segment's newest record is older than retentionMs. Negative values disable a rule.
@@ -108,6 +132,7 @@ private:
         uint64_t logEnd = 0;           // follower's LEO, as reported by its last fetch
         uint64_t leaderEndAtLastFetch = 0;
         int64_t lastCaughtUpMs = 0;    // last time it had everything the leader had at its previous fetch
+        bool fetched = false;          // has actually fetched this partition (not just seeded)
     };
 
     Segment& active() { return *segments_.back(); }
@@ -130,6 +155,10 @@ private:
     uint64_t truncatedOnOpen_ = 0;
     std::vector<EpochEntry> epochs_;
     void persistEpochs() const;  // requires mu_
+    std::map<uint64_t, ProducerEntry> producers_;
+    int64_t producersSavedMs_ = 0;
+    bool producersDirty_ = false;
+    void maybePersistProducers(bool force);  // requires mu_
 };
 
 int64_t nowMillis();

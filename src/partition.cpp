@@ -60,6 +60,76 @@ Partition::Partition(fs::path dir, PartitionConfig config) : dir_(std::move(dir)
     std::ifstream in(dir_ / "leader-epochs");
     uint64_t e = 0, start = 0;
     while (in >> e >> start) epochs_.emplace_back(e, start);
+
+    std::ifstream ps(dir_ / "producer-state");
+    ProducerEntry pe;
+    const uint64_t leo = segments_.back()->nextOffset();
+    while (ps >> pe.producerId >> pe.sequence >> pe.baseOffset >> pe.lastOffset) {
+        if (pe.lastOffset < leo) producers_[pe.producerId] = pe;  // never trust state past our log
+    }
+}
+
+void Partition::maybePersistProducers(bool force) {
+    if (!producersDirty_) return;
+    const int64_t now = nowMillis();
+    if (!force && now - producersSavedMs_ < 1000) return;  // snapshot at most once a second
+    const fs::path tmp = dir_ / "producer-state.tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        for (const auto& [id, p] : producers_)
+            out << p.producerId << " " << p.sequence << " " << p.baseOffset << " " << p.lastOffset << "\n";
+    }
+    fs::rename(tmp, dir_ / "producer-state");
+    producersSavedMs_ = now;
+    producersDirty_ = false;
+}
+
+Partition::IdempotentAppend Partition::appendIdempotent(uint64_t producerId, uint32_t sequence,
+                                                        const std::vector<Record>& records, int64_t timestamp) {
+    if (records.empty()) throw KafkaError(ErrorCode::InvalidRequest, "empty batch");
+    std::lock_guard lock(mu_);
+    auto it = producers_.find(producerId);
+    if (it != producers_.end()) {
+        const ProducerEntry& last = it->second;
+        if (sequence == last.sequence) return {last.baseOffset, true};  // a retry: already written
+        if (sequence != last.sequence + 1) {
+            throw KafkaError(ErrorCode::OutOfOrderSequence, "expected sequence " + std::to_string(last.sequence + 1) +
+                                                                ", got " + std::to_string(sequence));
+        }
+    }
+    rollIfNeeded();
+    const uint64_t first = active().appendBatch(records, timestamp);
+    producers_[producerId] = {producerId, sequence, first, first + records.size() - 1};
+    producersDirty_ = true;
+    afterAppend(records.size());
+    return {first, false};
+}
+
+std::vector<Partition::ProducerEntry> Partition::producerEntriesIn(uint64_t fromOffset, uint64_t toOffset) const {
+    std::lock_guard lock(mu_);
+    std::vector<ProducerEntry> out;
+    for (const auto& [id, p] : producers_) {
+        if (p.lastOffset >= fromOffset && p.lastOffset < toOffset) out.push_back(p);
+    }
+    return out;
+}
+
+void Partition::applyProducerEntries(const std::vector<ProducerEntry>& entries) {
+    if (entries.empty()) return;
+    std::lock_guard lock(mu_);
+    const uint64_t leo = segments_.back()->nextOffset();
+    for (const auto& p : entries) {
+        if (p.lastOffset >= leo) continue;  // its records are not here (yet)
+        auto it = producers_.find(p.producerId);
+        if (it == producers_.end() || it->second.lastOffset < p.lastOffset) producers_[p.producerId] = p;
+    }
+    producersDirty_ = true;
+    maybePersistProducers(false);
+}
+
+size_t Partition::producerCount() const {
+    std::lock_guard lock(mu_);
+    return producers_.size();
 }
 
 void Partition::persistEpochs() const {
@@ -149,6 +219,12 @@ uint64_t Partition::truncateTo(uint64_t offset) {
     }
     while (!epochs_.empty() && epochs_.back().second > offset) epochs_.pop_back();
     persistEpochs();
+    for (auto it = producers_.begin(); it != producers_.end();) {
+        if (it->second.lastOffset >= offset) it = producers_.erase(it);  // that batch is gone
+        else ++it;
+    }
+    producersDirty_ = true;
+    maybePersistProducers(true);
     if (cfg_.followerMode) leaderHw_ = std::min(leaderHw_, offset);
     hw_ = std::min(hw_, offset);
     unflushed_ = 0;
@@ -162,6 +238,7 @@ void Partition::rollIfNeeded() {
 }
 
 void Partition::afterAppend(size_t count) {
+    maybePersistProducers(false);
     unflushed_ += static_cast<uint32_t>(count);
     if (cfg_.flushEveryMessages > 0 && unflushed_ >= cfg_.flushEveryMessages) {
         active().flush();
@@ -235,12 +312,13 @@ bool Partition::inSync(const ReplicaState& r, int64_t nowMs) const {
     return nowMs - r.lastCaughtUpMs <= cfg_.replicaLagMs;
 }
 
-void Partition::recordReplicaFetch(uint32_t replicaId, uint64_t fetchOffset, int64_t nowMs) {
+void Partition::recordReplicaFetch(uint32_t replicaId, uint64_t fetchOffset, int64_t nowMs, bool seedOnly) {
     std::lock_guard lock(mu_);
     const uint64_t leo = segments_.back()->nextOffset();
     auto [it, inserted] = replicas_.try_emplace(replicaId);
     ReplicaState& r = it->second;
     r.logEnd = std::min(fetchOffset, leo);
+    if (!seedOnly) r.fetched = true;
     // Same rule as Kafka: a follower counts as caught up if it now has everything the leader
     // had when the follower made its *previous* fetch. Under steady load the follower is
     // always slightly behind the current LEO, so comparing with the current LEO would kick
@@ -248,6 +326,13 @@ void Partition::recordReplicaFetch(uint32_t replicaId, uint64_t fetchOffset, int
     if (inserted ? fetchOffset >= leo : fetchOffset >= r.leaderEndAtLastFetch) r.lastCaughtUpMs = nowMs;
     r.leaderEndAtLastFetch = leo;
     refreshHighWatermark(nowMs);
+}
+
+size_t Partition::replicasThatFetched() const {
+    std::lock_guard lock(mu_);
+    size_t n = 0;
+    for (const auto& [id, r] : replicas_) n += r.fetched ? 1 : 0;
+    return n;
 }
 
 size_t Partition::inSyncReplicaCount(int64_t nowMs) const {
@@ -362,6 +447,7 @@ size_t Partition::segmentCount() const {
 
 void Partition::flush() {
     std::lock_guard lock(mu_);
+    maybePersistProducers(true);
     active().flush();
     unflushed_ = 0;
 }

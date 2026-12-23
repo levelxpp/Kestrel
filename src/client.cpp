@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <stdexcept>
+#include <random>
 #include <thread>
 
 #include "kestrel/net.h"
@@ -75,6 +76,28 @@ ProduceResult Client::produce(const std::string& topic, int32_t partition, const
     return out;
 }
 
+ProduceResult Client::produceIdempotent(const std::string& topic, uint32_t partition, const std::vector<Record>& records,
+                                        int16_t acks, uint64_t producerId, uint32_t sequence) {
+    ByteWriter w = begin(ApiKey::Produce);
+    w.str(topic);
+    w.i32(static_cast<int32_t>(partition));
+    w.u16(static_cast<uint16_t>(acks));
+    w.u32(static_cast<uint32_t>(records.size()));
+    for (const auto& rec : records) {
+        w.bytes(rec.key);
+        w.bytes(rec.value);
+    }
+    w.u64(producerId);
+    w.u32(sequence);
+    const auto resp = call(w);
+    ByteReader r(resp);
+    r.skip(kResponseHeaderBytes);
+    ProduceResult out;
+    out.partition = r.u32();
+    out.baseOffset = r.u64();
+    return out;
+}
+
 RawFetchResult Client::fetchRaw(const std::string& topic, uint32_t partition, uint64_t offset, uint32_t maxBytes) {
     ByteWriter w = begin(ApiKey::Fetch);
     w.str(topic);
@@ -135,6 +158,15 @@ std::vector<ReplicaFetchResult> Client::replicaFetch(uint32_t replicaId, uint32_
         r.skip(n);
         res.bytes.assign(resp.begin() + static_cast<std::ptrdiff_t>(start),
                          resp.begin() + static_cast<std::ptrdiff_t>(start + n));
+        const uint32_t m = r.u32();
+        for (uint32_t i = 0; i < m; ++i) {
+            Partition::ProducerEntry pe;
+            pe.producerId = r.u64();
+            pe.sequence = r.u32();
+            pe.baseOffset = r.u64();
+            pe.lastOffset = r.u64();
+            res.producers.push_back(pe);
+        }
     }
     return out;
 }
@@ -267,7 +299,11 @@ std::vector<PartitionEpochs> Client::leaderEpochs(const std::vector<std::pair<st
 
 ClusterClient::ClusterClient(std::vector<std::pair<std::string, uint16_t>> brokers, int requestTimeoutMs,
                              int retryDeadlineMs)
-    : brokers_(std::move(brokers)), requestTimeoutMs_(requestTimeoutMs), retryDeadlineMs_(retryDeadlineMs) {}
+    : brokers_(std::move(brokers)), requestTimeoutMs_(requestTimeoutMs), retryDeadlineMs_(retryDeadlineMs) {
+    std::random_device rd;
+    producerId_ = (static_cast<uint64_t>(rd()) << 32) ^ rd() ^
+                  static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+}
 
 void ClusterClient::discover() {
     leader_.reset();
@@ -329,7 +365,38 @@ void ClusterClient::createTopic(const std::string& topic, uint32_t partitions) {
 
 ProduceResult ClusterClient::produce(const std::string& topic, int32_t partition, const std::vector<Record>& records,
                                      int16_t acks) {
-    return withLeader([&](Client& c) { return c.produce(topic, partition, records, acks); });
+    if (!idempotent_) return withLeader([&](Client& c) { return c.produce(topic, partition, records, acks); });
+    uint32_t p;
+    if (partition >= 0) {
+        p = static_cast<uint32_t>(partition);
+    } else {
+        auto it = partitionCounts_.find(topic);
+        if (it == partitionCounts_.end()) {
+            const auto md = withLeader([&](Client& c) { return c.metadata(); });
+            for (const auto& [t, n] : md) partitionCounts_[t] = n;
+            it = partitionCounts_.find(topic);
+            if (it == partitionCounts_.end()) throw KafkaError(ErrorCode::UnknownTopic, topic);
+        }
+        const uint32_t n = it->second;
+        p = !records.empty() && !records.front().key.empty() ? static_cast<uint32_t>(fnv1a(records.front().key) % n)
+                                                             : static_cast<uint32_t>(roundRobin_++ % n);
+    }
+    uint32_t& seq = nextSeq_[{topic, p}];
+    const uint32_t mine = seq;
+    // Every retry inside withLeader resends the same (producer id, sequence): the leader, old or
+    // new, recognises it and returns the original offset instead of writing a duplicate.
+    try {
+        ProduceResult res =
+            withLeader([&](Client& c) { return c.produceIdempotent(topic, p, records, acks, producerId_, mine); });
+        ++seq;
+        return res;
+    } catch (...) {
+        // Unknown outcome: the batch may or may not be stored. Start a new producer id so the next
+        // batch is not mistaken for a retry of this one (Kafka bumps the producer epoch likewise).
+        producerId_ = producerId_ * 6364136223846793005ull + 1442695040888963407ull;
+        nextSeq_.clear();
+        throw;
+    }
 }
 
 FetchResult ClusterClient::fetch(const std::string& topic, uint32_t partition, uint64_t offset, uint32_t maxBytes) {
