@@ -1,3 +1,4 @@
+#include <stdexcept>
 #include "kestrel/segment.h"
 
 #include <fcntl.h>
@@ -275,6 +276,21 @@ size_t Segment::appendRaw(const uint8_t* data, size_t n) {
     next_ = offset;
     maxTimestamp_ = maxTs;
     return count;
+}
+
+void Segment::truncateTo(uint64_t offset) {
+    if (offset >= next_) return;
+    if (offset < base_) throw std::invalid_argument("truncateTo below segment base");
+    const Range r = locate(offset, next_, 1, true);
+    const uint64_t pos = r.position;
+    if (::ftruncate(logFd_.get(), static_cast<off_t>(pos)) < 0) throwErrno("ftruncate");
+    const auto rel = static_cast<uint32_t>(offset - base_);
+    while (!index_.empty() && (index_.back().first >= rel || index_.back().second >= pos)) index_.pop_back();
+    if (index_.empty() && pos > 0) index_.emplace_back(0, 0);
+    rewriteIndexFile();
+    size_ = pos;
+    next_ = offset;
+    bytesSinceIndex_ = index_.empty() ? 0 : pos - index_.back().second;
 }
 
 Segment::Range Segment::locate(uint64_t offset, uint64_t limitOffset, size_t maxBytes, bool mustReturnOne) const {

@@ -55,6 +55,10 @@ public:
     // Appends the bytes of `range` to `out` (pread).
     void readRange(const Range& range, std::vector<uint8_t>& out) const;
 
+    // Drops every record with offset >= `offset` (base <= offset <= nextOffset). Used to cut a
+    // divergent tail after a leader change. Readers holding older ranges must not read past it.
+    void truncateTo(uint64_t offset);
+
     void flush();        // fdatasync log + index
     void removeFiles();  // unlink log + index; open descriptors stay valid for in-flight readers
 

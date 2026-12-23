@@ -27,7 +27,7 @@ enum class ApiKey : uint16_t {
     FetchOffset = 5,   // str group, str topic, u32 partition                -> u64 offset
     Metadata = 6,      // (empty) -> u32 n, n x {str topic, u32 partitions}
     ListOffsets = 7,   // str topic, u32 partition -> u64 logStart, u64 highWatermark, u64 logEnd
-    ReplicaFetch = 8,  // u32 replicaId, u32 maxWaitMs, u32 maxBytesPerPartition,
+    ReplicaFetch = 8,  // u32 replicaId, u64 epoch, u8 flags, u32 maxWaitMs, u32 maxBytesPerPartition,
                        //   u32 n, n x {str topic, u32 partition, u64 offset, u64 knownHighWatermark}
                        //   -> u32 n, n x {str topic, u32 partition, u16 error, u64 highWatermark,
                        //                  u64 logStartOffset, u32 nBytes, <raw records>}
@@ -35,7 +35,22 @@ enum class ApiKey : uint16_t {
                        //   the log end (not the HW), and long-polls: if no partition has new data
                        //   and no HW moved past what the follower knows, the leader holds the
                        //   request for up to maxWaitMs.
+                       //   epoch fences stale leaders/followers (FencedLeaderEpoch). flags bit 0 =
+                       //   peer catch-up: a would-be candidate copying data from a peer before an
+                       //   election; any broker serves it, without long-poll or ISR bookkeeping.
+
+    // ---- leader election (Raft-style, see cluster.cpp) ----
+    Vote = 9,          // u32 candidateId, u64 epoch, u64 lastEpoch, u32 n, n x {str topic, u32 partition, u64 logEnd}
+                       //   -> u64 epoch, u8 granted
+    Heartbeat = 10,    // u32 leaderId, u64 epoch, str host, u16 port -> u64 epoch
+    LeaderInfo = 11,   // (empty) -> u64 epoch, u32 leaderId (0xffffffff = unknown), str host, u16 port,
+                       //            u64 lastEpoch, u8 role (0 follower, 1 candidate, 2 leader)
+    LeaderEpochs = 12, // u32 n, n x {str topic, u32 partition}
+                       //   -> u32 n, n x {u16 error, u64 logEnd, u32 m, m x {u64 epoch, u64 startOffset}}
 };
+
+constexpr uint8_t kReplicaFetchPeerCatchUp = 1;
+constexpr uint32_t kNoLeader = 0xffffffffu;
 
 // Produce acknowledgement levels.
 constexpr int16_t kAcksLeader = 1;  // reply once the leader has written the batch
@@ -54,6 +69,7 @@ enum class ErrorCode : uint16_t {
     NotLeader = 9,           // write sent to a follower
     NotEnoughReplicas = 10,  // acks=all but fewer than min.insync.replicas are in sync
     RequestTimedOut = 11,    // acks=all and replicas did not confirm in time (data IS on the leader)
+    FencedLeaderEpoch = 12,  // request carried an older/newer leader epoch than this broker's
     Internal = 99,
 };
 

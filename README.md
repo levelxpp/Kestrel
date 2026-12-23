@@ -14,9 +14,14 @@ beyond the standard library and Linux system calls.
 - **Crash recovery**: CRC-checked records, torn-write truncation, index rebuild
 - **Leader–follower replication**: pull-based, long-polling multi-partition fetches, ISR
   tracking, high watermark, `acks=1` / `acks=all`, `min.insync.replicas`
+- **Automatic leader election** (`--peers`): a Raft-style protocol with persisted epochs and
+  votes, randomised election timeouts, heartbeats, check-quorum, leader stickiness, epoch
+  fencing and leader-epoch based truncation of a returning ex-leader's divergent tail.
+  Measured: **0 acknowledged writes lost over 20 leader kills**, writes resume in **~1 s median**
 - **Retention** by size and by age, safe for in-flight reads
 - **Consumer groups**: committed offsets persisted atomically
-- Client library, CLI tools, benchmark, and **37 tests** (clean under ASan, UBSan and TSan)
+- Client library (incl. a failover-aware `ClusterClient`), CLI tools, benchmarks, and
+  **43 tests** (clean under ASan, UBSan and TSan)
 
 ```
  Producers / Consumers                    LEADER (broker 0)                         FOLLOWER (broker 1)
@@ -165,6 +170,56 @@ A background thread deletes the oldest inactive segments while a partition excee
 deletes the active segment or data above the high watermark. Consumers that fall behind get
 `OffsetOutOfRange` and can restart from `ListOffsets.logStart` (`kestrel-consume --from earliest`).
 
+## Automatic leader election (`cluster.cpp`)
+
+Start every broker with the others as `--peers`; no broker is configured as leader:
+
+```bash
+./build/kestrel-broker --port 9101 --broker-id 1 --data ./b1 --min-insync 2 --peers 2@127.0.0.1:9102,3@127.0.0.1:9103 &
+./build/kestrel-broker --port 9102 --broker-id 2 --data ./b2 --min-insync 2 --peers 1@127.0.0.1:9101,3@127.0.0.1:9103 &
+./build/kestrel-broker --port 9103 --broker-id 3 --data ./b3 --min-insync 2 --peers 1@127.0.0.1:9101,2@127.0.0.1:9102 &
+# kill -9 the leader: another broker is elected within about a second
+```
+
+- **Epochs and votes** (Raft terms). Each broker persists `(epoch, votedFor, lastEpoch)` with
+  fsync + rename before replying, so it never votes twice in an epoch, even across a crash.
+- **Elections.** Followers expect a heartbeat (or a successful replica fetch) from the leader.
+  After a random timeout in `[T, 2T)` (default T = 600 ms) a follower bumps the epoch and asks
+  for votes; a majority wins. Voters that heard from a live leader within T ignore candidates
+  (*leader stickiness*), so a broker that was briefly cut off cannot disrupt a healthy cluster.
+- **Keeping committed data.** A vote goes only to a candidate whose `lastEpoch` is newer, or
+  equal with a log end ≥ the voter's in *every* partition. A committed (`acks=all`) record is on
+  every in-sync replica and a winner needs a majority, so the winner has every committed record.
+  Because followers can be ahead on different partitions (A on p0, B on p1), which would make
+  both lose, a would-be candidate first copies what its same-epoch peers have and it lacks
+  (*peer catch-up*).
+- **Check-quorum.** A leader that cannot reach a majority for T steps down and stops taking
+  writes, so a partitioned ex-leader does not keep acknowledging `acks=1` writes.
+- **Fencing.** Replica fetches carry the epoch: a stale leader that sees a newer epoch steps down
+  and old-epoch requests get `FencedLeaderEpoch`. Pending `acks=all` waits end when a leader
+  steps down.
+- **Divergent tails.** Every partition keeps a leader-epoch cache (epoch → first offset). A
+  broker that starts following a new leader fetches the leader's cache, finds where the logs
+  diverge (like Kafka's `OffsetsForLeaderEpoch`) and truncates its tail before fetching.
+- **New leader HW.** The replicas that voted are seeded as in sync at the old HW, so the HW does
+  not jump ahead of them and `acks=all` does not wait for brokers that are down.
+- **Clients.** `LeaderInfo` tells any broker's view of the leader; `ClusterClient` retries
+  `NotLeader`, `FencedLeaderEpoch`, timeouts and dead connections on the new leader. A produce
+  retried after a timeout may be stored twice (at-least-once).
+
+**Failover benchmark** (`kestrel-failover`, 3 brokers on one 2-vCPU VM, defaults T = 600 ms,
+heartbeat 100 ms, `acks=all`, `min.insync=2`): a producer writes continuously while the leader
+is killed 20 times (and restarted 1 s later each time).
+
+| Metric | Result |
+|---|---|
+| Leader kills | 20 |
+| Time from kill to next acknowledged write | median ~0.98 s, max ~1.2 s |
+| Acknowledged writes | ~460,000 |
+| Acknowledged writes lost | **0** |
+| Duplicates from client retries | 14 |
+| Replicas converged to identical logs | yes |
+
 ## Benchmarks
 
 `kestrel-bench` against brokers on the same **2-vCPU cloud VM** over loopback (clients, leader and
@@ -198,7 +253,7 @@ thread-per-connection version (~2.6M msgs/s with 4 clients), but it serves 1,000
 with a fixed number of threads, and zero-copy fetch doubled consume throughput.
 Numbers vary by machine; run `kestrel-bench` on yours.
 
-## Tests (`tests/`, 37 tests)
+## Tests (`tests/`, 43 tests)
 
 - **Protocol**: encoding, round-trips, truncated input, CRC-32 and FNV-1a check values.
 - **Storage**: append/read, sparse-index lookups, `maxBytes`, segment rolling, cross-segment
@@ -211,14 +266,18 @@ Numbers vary by machine; run `kestrel-bench` on yours.
   uncommitted records, ISR shrinking after a follower dies, follower restart and reset after
   leader retention, new topics starting with followers in the ISR, a follower joining an empty
   cluster, follower consumers seeing data promptly, no busy-looping when idle.
+- **Leader election**: exactly one agreed leader, failover with no acknowledged write lost and
+  the client finding the new leader, a returning ex-leader truncating its divergent tail, a
+  leader without quorum refusing writes, epochs surviving restarts, repeated leader kills with
+  all replicas converging.
 - **End to end**: full produce/fetch/commit flow and error codes, key partitioning, 8 concurrent
   producers (dense offsets, per-producer order), restart durability, malformed requests.
 
 ## Known limitations
 
-- No automatic leader election or controller: failover is manual, and a leader that comes back
-  after a failover is not fenced (no leader epochs), so its divergent tail is not truncated.
+- In static mode (`--leader`) failover is manual; use `--peers` for automatic election.
 - One leader per cluster: all partitions are led by the same broker.
+- Cluster membership is static (no adding/removing brokers at runtime).
 - Consumer-group offsets are not replicated.
 - A restarted leader assumes everything on disk is committed (the HW is not persisted).
 - One in-flight request per connection; a long-poll occupies a worker thread.
@@ -229,6 +288,6 @@ Numbers vary by machine; run `kestrel-bench` on yours.
 include/kestrel/  bytes, crc32, protocol, record, record_codec, segment, partition,
                     log_manager, offset_store, server, broker, client, net, fd
 src/                implementation
-tools/              kestrel-broker, kestrel-produce, kestrel-consume, kestrel-bench
+tools/              kestrel-broker, kestrel-produce, kestrel-consume, kestrel-bench, kestrel-failover
 tests/              test framework + protocol, storage, e2e and feature tests
 ```

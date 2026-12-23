@@ -3,7 +3,9 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 
+#include <chrono>
 #include <stdexcept>
+#include <thread>
 
 #include "kestrel/net.h"
 #include "kestrel/record_codec.h"
@@ -103,9 +105,12 @@ FetchResult Client::fetch(const std::string& topic, uint32_t partition, uint64_t
 
 std::vector<ReplicaFetchResult> Client::replicaFetch(uint32_t replicaId, uint32_t maxWaitMs,
                                                      uint32_t maxBytesPerPartition,
-                                                     const std::vector<ReplicaFetchPartition>& partitions) {
+                                                     const std::vector<ReplicaFetchPartition>& partitions,
+                                                     uint64_t epoch, uint8_t flags) {
     ByteWriter w = begin(ApiKey::ReplicaFetch);
     w.u32(replicaId);
+    w.u64(epoch);
+    w.u8(flags);
     w.u32(maxWaitMs);
     w.u32(maxBytesPerPartition);
     w.u32(static_cast<uint32_t>(partitions.size()));
@@ -185,6 +190,154 @@ std::vector<std::pair<std::string, uint32_t>> Client::metadata() {
         out.emplace_back(std::move(name), r.u32());
     }
     return out;
+}
+
+VoteResult Client::vote(uint32_t candidateId, uint64_t epoch, uint64_t lastEpoch,
+                        const std::vector<PartitionLogEnd>& ends) {
+    ByteWriter w = begin(ApiKey::Vote);
+    w.u32(candidateId);
+    w.u64(epoch);
+    w.u64(lastEpoch);
+    w.u32(static_cast<uint32_t>(ends.size()));
+    for (const auto& e : ends) {
+        w.str(e.topic);
+        w.u32(e.partition);
+        w.u64(e.logEnd);
+    }
+    const auto resp = call(w);
+    ByteReader r(resp);
+    r.skip(kResponseHeaderBytes);
+    VoteResult out;
+    out.epoch = r.u64();
+    out.granted = r.u8() != 0;
+    return out;
+}
+
+uint64_t Client::heartbeat(uint32_t leaderId, uint64_t epoch, const std::string& host, uint16_t port) {
+    ByteWriter w = begin(ApiKey::Heartbeat);
+    w.u32(leaderId);
+    w.u64(epoch);
+    w.str(host);
+    w.u16(port);
+    const auto resp = call(w);
+    ByteReader r(resp);
+    r.skip(kResponseHeaderBytes);
+    return r.u64();
+}
+
+LeaderInfoResult Client::leaderInfo() {
+    ByteWriter w = begin(ApiKey::LeaderInfo);
+    const auto resp = call(w);
+    ByteReader r(resp);
+    r.skip(kResponseHeaderBytes);
+    LeaderInfoResult out;
+    out.epoch = r.u64();
+    out.leaderId = r.u32();
+    out.host = r.str();
+    out.port = r.u16();
+    out.lastEpoch = r.u64();
+    out.role = r.u8();
+    return out;
+}
+
+std::vector<PartitionEpochs> Client::leaderEpochs(const std::vector<std::pair<std::string, uint32_t>>& partitions) {
+    ByteWriter w = begin(ApiKey::LeaderEpochs);
+    w.u32(static_cast<uint32_t>(partitions.size()));
+    for (const auto& [t, p] : partitions) {
+        w.str(t);
+        w.u32(p);
+    }
+    const auto resp = call(w);
+    ByteReader r(resp);
+    r.skip(kResponseHeaderBytes);
+    std::vector<PartitionEpochs> out(r.u32());
+    for (auto& pe : out) {
+        pe.error = static_cast<ErrorCode>(r.u16());
+        pe.logEnd = r.u64();
+        const uint32_t m = r.u32();
+        for (uint32_t i = 0; i < m; ++i) {
+            const uint64_t e = r.u64();
+            pe.epochs.emplace_back(e, r.u64());
+        }
+    }
+    return out;
+}
+
+// ------------------------------------------------------------------ ClusterClient
+
+ClusterClient::ClusterClient(std::vector<std::pair<std::string, uint16_t>> brokers, int requestTimeoutMs,
+                             int retryDeadlineMs)
+    : brokers_(std::move(brokers)), requestTimeoutMs_(requestTimeoutMs), retryDeadlineMs_(retryDeadlineMs) {}
+
+void ClusterClient::discover() {
+    leader_.reset();
+    for (const auto& [host, port] : brokers_) {
+        try {
+            Client c(host, port, 500);
+            const LeaderInfoResult info = c.leaderInfo();
+            if (info.leaderId == kNoLeader) continue;
+            if (info.role == 2) {  // asked the leader itself
+                leader_ = std::make_unique<Client>(host, port, requestTimeoutMs_);
+            } else {
+                leader_ = std::make_unique<Client>(info.host, info.port, requestTimeoutMs_);
+                if (leader_->leaderInfo().role != 2) {  // stale hint
+                    leader_.reset();
+                    continue;
+                }
+            }
+            if (info.leaderId != leaderId_) ++leaderChanges_;
+            leaderId_ = info.leaderId;
+            return;
+        } catch (const std::exception&) {
+        }
+    }
+    throw std::runtime_error("no leader available");
+}
+
+template <typename F>
+auto ClusterClient::withLeader(F&& fn) -> decltype(fn(std::declval<Client&>())) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(retryDeadlineMs_);
+    while (true) {
+        try {
+            if (!leader_) discover();
+            return fn(*leader_);
+        } catch (const KafkaError& e) {
+            const bool retriable = e.code() == ErrorCode::NotLeader || e.code() == ErrorCode::FencedLeaderEpoch ||
+                                   e.code() == ErrorCode::RequestTimedOut || e.code() == ErrorCode::NotEnoughReplicas;
+            if (!retriable || std::chrono::steady_clock::now() >= deadline) throw;
+            leader_.reset();
+        } catch (const DecodeError&) {
+            throw;
+        } catch (const std::exception&) {  // connection refused/reset, socket timeout, no leader yet
+            if (std::chrono::steady_clock::now() >= deadline) throw;
+            leader_.reset();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+}
+
+void ClusterClient::createTopic(const std::string& topic, uint32_t partitions) {
+    withLeader([&](Client& c) {
+        try {
+            c.createTopic(topic, partitions);
+        } catch (const KafkaError& e) {
+            if (e.code() != ErrorCode::TopicExists) throw;  // a retry may find it already created
+        }
+        return 0;
+    });
+}
+
+ProduceResult ClusterClient::produce(const std::string& topic, int32_t partition, const std::vector<Record>& records,
+                                     int16_t acks) {
+    return withLeader([&](Client& c) { return c.produce(topic, partition, records, acks); });
+}
+
+FetchResult ClusterClient::fetch(const std::string& topic, uint32_t partition, uint64_t offset, uint32_t maxBytes) {
+    return withLeader([&](Client& c) { return c.fetch(topic, partition, offset, maxBytes); });
+}
+
+OffsetsInfo ClusterClient::listOffsets(const std::string& topic, uint32_t partition) {
+    return withLeader([&](Client& c) { return c.listOffsets(topic, partition); });
 }
 
 }  // namespace kestrel

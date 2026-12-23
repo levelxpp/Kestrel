@@ -16,7 +16,7 @@ namespace {
 
 PartitionConfig partitionConfigFor(const BrokerConfig& cfg) {
     PartitionConfig p = cfg.partition;
-    p.followerMode = cfg.isFollower();
+    p.followerMode = cfg.isFollower() || cfg.clustered();  // clustered brokers start as followers
     return p;
 }
 
@@ -57,11 +57,13 @@ void Broker::start() {
     server_ = std::make_unique<Server>(std::move(listenFd), cfg_.workerThreads,
                                        [this](std::vector<uint8_t>&& req) { return handleRequest(std::move(req)); });
     running_ = true;
+    if (cfg_.clustered()) loadClusterState();
     server_->start();
     if (cfg_.retentionBytes >= 0 || cfg_.retentionMs >= 0) {
         retentionThread_ = std::thread([this] { retentionLoop(); });
     }
-    if (cfg_.isFollower()) replicaThread_ = std::thread([this] { replicaLoop(); });
+    if (cfg_.isFollower() || cfg_.clustered()) replicaThread_ = std::thread([this] { replicaLoop(); });
+    if (cfg_.clustered()) electionThread_ = std::thread([this] { electionLoop(); });
 }
 
 void Broker::stop() {
@@ -73,6 +75,7 @@ void Broker::stop() {
         std::lock_guard lock(replicaSockMu_);
         if (replicaSockFd_ >= 0) ::shutdown(replicaSockFd_, SHUT_RDWR);  // unblock our own long-poll
     }
+    if (electionThread_.joinable()) electionThread_.join();
     if (retentionThread_.joinable()) retentionThread_.join();
     if (replicaThread_.joinable()) replicaThread_.join();
     if (server_) server_->stop();
@@ -126,21 +129,54 @@ void Broker::replicaLoop() {
     bool reportedDown = false;
     std::vector<ReplicaFetchPartition> wanted;
     int64_t lastMetadataMs = 0;
+    // Clustered mode: the leader to follow changes over time (see cluster.cpp).
+    std::string curHost = cfg_.leaderHost;
+    uint16_t curPort = cfg_.leaderPort;
+    uint64_t curEpoch = 0, curGen = ~0ull;
+    bool synced = !cfg_.clustered();
 
     while (running_) {
+        if (cfg_.clustered()) {
+            bool follow;
+            uint64_t gen;
+            {
+                std::lock_guard lock(clusterMu_);
+                follow = role_ == Role::Follower && leaderId_ != kNoLeader && leaderId_ != cfg_.brokerId;
+                gen = leaderGen_;
+                if (gen != curGen) {
+                    curHost = leaderHost_;
+                    curPort = leaderPort_;
+                    curEpoch = epoch_;
+                }
+            }
+            if (!follow || gen != curGen) {
+                dropLeader();
+                synced = false;
+                wanted.clear();
+                curGen = follow ? gen : ~0ull;
+                if (!follow) {
+                    sleepUnlessStopping(10);
+                    continue;
+                }
+            }
+        }
         try {
             if (!leader) {
                 // Socket timeout must exceed the long-poll time, or idle polls would look like failures.
-                auto c = std::make_unique<Client>(cfg_.leaderHost, cfg_.leaderPort,
-                                                  static_cast<int>(cfg_.replicaMaxWaitMs) + 3000);
+                auto c = std::make_unique<Client>(curHost, curPort, static_cast<int>(cfg_.replicaMaxWaitMs) + 3000);
                 std::lock_guard lock(replicaSockMu_);
                 if (!running_) break;
                 replicaSockFd_ = c->socketFd();
                 leader = std::move(c);
-                std::cerr << "replica " << cfg_.brokerId << ": connected to leader " << cfg_.leaderHost << ":"
-                          << cfg_.leaderPort << "\n";
+                std::cerr << "replica " << cfg_.brokerId << ": connected to leader " << curHost << ":" << curPort
+                          << "\n";
                 reportedDown = false;
                 lastMetadataMs = 0;
+            }
+            if (!synced) {
+                // New leader: cut any divergent tail before fetching (leader-epoch truncation).
+                if (!syncWithLeader(*leader, curEpoch)) continue;
+                synced = true;
             }
 
             // Refresh the topic list now and then (and right after an empty poll, which is
@@ -159,6 +195,14 @@ void Broker::replicaLoop() {
                     } catch (const KafkaError&) {
                         logs_.createTopic(topic, count);  // mirror the leader's topic layout
                         local = count;
+                        if (cfg_.clustered()) {
+                            std::vector<std::pair<std::string, uint32_t>> parts;
+                            for (uint32_t p = 0; p < count; ++p) parts.emplace_back(topic, p);
+                            const auto eps = leader->leaderEpochs(parts);
+                            for (uint32_t p = 0; p < count && p < eps.size(); ++p) {
+                                logs_.partition(topic, p).replaceEpochs(eps[p].epochs);
+                            }
+                        }
                     }
                     for (uint32_t p = 0; p < std::min(count, local); ++p) {
                         auto it = knownHw.find({topic, p});
@@ -171,7 +215,13 @@ void Broker::replicaLoop() {
             }
 
             for (auto& w : wanted) w.offset = logs_.partition(w.topic, w.partition).logEndOffset();
-            const auto results = leader->replicaFetch(cfg_.brokerId, cfg_.replicaMaxWaitMs, 1u << 20, wanted);
+            const auto results =
+                leader->replicaFetch(cfg_.brokerId, cfg_.replicaMaxWaitMs, 1u << 20, wanted, curEpoch);
+            if (cfg_.clustered()) {
+                std::lock_guard lock(clusterMu_);
+                if (leaderGen_ == curGen) lastLeaderContactMs_ = nowMillis();  // a fetch counts as a heartbeat
+                else continue;  // leader changed while we were polling: discard this response
+            }
 
             bool progressed = false;  // new records or a new HW: the poll was not spurious
             for (size_t i = 0; i < results.size(); ++i) {
@@ -207,7 +257,12 @@ void Broker::replicaLoop() {
                 reportedDown = true;
             }
             dropLeader();
-            sleepUnlessStopping(500);
+            if (cfg_.clustered()) {
+                synced = false;
+                sleepUnlessStopping(20);
+            } else {
+                sleepUnlessStopping(500);
+            }
         }
     }
     dropLeader();
@@ -233,13 +288,24 @@ std::vector<uint8_t> Broker::handle(const std::vector<uint8_t>& request) {
 }
 
 void Broker::handleReplicaFetch(ByteReader& r, Response& out) {
-    if (cfg_.isFollower()) throw KafkaError(ErrorCode::NotLeader, "this broker is a read-only follower");
     const uint32_t replicaId = r.u32();
-    {
+    const uint64_t reqEpoch = r.u64();
+    const bool peerCatchUp = (r.u8() & kReplicaFetchPeerCatchUp) != 0;
+    if (!peerCatchUp) {
+        if (cfg_.clustered()) {
+            std::lock_guard lock(clusterMu_);
+            if (reqEpoch > epoch_) {
+                stepDown(reqEpoch);  // someone saw a newer leader: we are stale
+                throw KafkaError(ErrorCode::FencedLeaderEpoch, "newer epoch " + std::to_string(reqEpoch));
+            }
+            if (reqEpoch < epoch_) throw KafkaError(ErrorCode::FencedLeaderEpoch, "current epoch " + std::to_string(epoch_));
+        }
+        if (followerNow()) throw KafkaError(ErrorCode::NotLeader, "this broker is a read-only follower");
         std::lock_guard lock(knownReplicasMu_);
         knownReplicas_.insert(replicaId);
     }
-    const int64_t deadline = nowMillis() + std::min<uint32_t>(r.u32(), 5000);
+    const uint32_t maxWait = r.u32();
+    const int64_t deadline = nowMillis() + (peerCatchUp ? 0 : std::min<uint32_t>(maxWait, 5000));
     const uint32_t maxBytesPer = std::min(r.u32(), kMaxFetchBytes);
     const uint32_t n = r.u32();
     if (n > 100000) throw KafkaError(ErrorCode::InvalidRequest, "too many partitions");
@@ -261,6 +327,7 @@ void Broker::handleReplicaFetch(ByteReader& r, Response& out) {
 
     // The follower asks for `offset`, which proves it has everything below it.
     for (const auto& w : wants) {
+        if (peerCatchUp) break;
         try {
             logs_.partition(w.topic, w.partition).recordReplicaFetch(replicaId, w.offset, nowMillis());
         } catch (const KafkaError&) {
@@ -305,8 +372,8 @@ void Broker::handleReplicaFetch(ByteReader& r, Response& out) {
         }
         // Return early if a topic was created: the follower must add it to its fetch list.
         const bool newTopics = topicSeq_.load() != topicsAtStart;
-        if (anyData || newTopics || nowMillis() >= deadline || !running_) {
-            if (!anyData) {
+        if (anyData || newTopics || nowMillis() >= deadline || !running_ || (!peerCatchUp && followerNow())) {
+            if (!anyData && !peerCatchUp) {
                 // The follower waited the whole poll with nothing to fetch, i.e. it is fully caught
                 // up right now. Record that at response time too, otherwise an idle but healthy
                 // follower would look lagging for up to maxWaitMs and could drop out of the ISR.
@@ -333,7 +400,7 @@ Response Broker::handleRequest(std::vector<uint8_t>&& request) {
     BodyBuilder simple;  // for requests whose body is plain bytes or a single file range
 
     auto requireLeader = [this] {
-        if (cfg_.isFollower()) throw KafkaError(ErrorCode::NotLeader, "this broker is a read-only follower");
+        if (followerNow()) throw KafkaError(ErrorCode::NotLeader, "this broker is not the leader");
     };
 
     try {
@@ -348,6 +415,14 @@ Response Broker::handleRequest(std::vector<uint8_t>&& request) {
                 const std::string topic = r.str();
                 const uint32_t partitions = r.u32();
                 logs_.createTopic(topic, partitions);
+                if (cfg_.clustered()) {
+                    uint64_t e;
+                    {
+                        std::lock_guard lock(clusterMu_);
+                        e = epoch_;
+                    }
+                    for (uint32_t p = 0; p < partitions; ++p) logs_.partition(topic, p).assignEpoch(e);
+                }
                 // Like Kafka, a new partition starts with every known follower in its ISR
                 // (an empty log is trivially in sync). Otherwise acks=all on a brand-new topic
                 // would be acknowledged by the leader alone until the follower noticed the topic.
@@ -405,7 +480,8 @@ Response Broker::handleRequest(std::vector<uint8_t>&& request) {
                 }
                 const uint64_t base = part.append(records, nowMillis());
                 notifyNewData();
-                if (all && !part.waitForHighWatermark(base + records.size(), cfg_.ackTimeoutMs)) {
+                if (all && !part.waitForHighWatermark(base + records.size(), cfg_.ackTimeoutMs,
+                                                      [this] { return running_.load() && isLeaderNow(); })) {
                     throw KafkaError(ErrorCode::RequestTimedOut,
                                      "written to leader at offset " + std::to_string(base) +
                                          " but not confirmed by all in-sync replicas");
@@ -429,6 +505,20 @@ Response Broker::handleRequest(std::vector<uint8_t>&& request) {
             }
             case ApiKey::ReplicaFetch:
                 handleReplicaFetch(r, body);
+                break;
+            case ApiKey::Vote:
+                if (!cfg_.clustered()) throw KafkaError(ErrorCode::InvalidRequest, "not a clustered broker");
+                handleVote(r, w);
+                break;
+            case ApiKey::Heartbeat:
+                if (!cfg_.clustered()) throw KafkaError(ErrorCode::InvalidRequest, "not a clustered broker");
+                handleHeartbeat(r, w);
+                break;
+            case ApiKey::LeaderInfo:
+                handleLeaderInfo(w);
+                break;
+            case ApiKey::LeaderEpochs:
+                handleLeaderEpochs(r, w);
                 break;
             case ApiKey::ListOffsets: {
                 const std::string topic = r.str();

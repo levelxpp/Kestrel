@@ -3,7 +3,9 @@
 //             [--segment-bytes 67108864] [--index-interval 4096] [--flush-every 0]
 //             [--retention-bytes -1] [--retention-ms -1] [--retention-check-ms 5000]
 //             [--min-insync 1] [--ack-timeout-ms 5000] [--replica-lag-ms 10000]
-//             [--leader host:port]        (run as a follower of that leader)
+//             [--leader host:port]        (static follower of that leader; manual failover)
+//             [--peers id@host:port,...]  (clustered: automatic leader election among the peers)
+//             [--advertised-host H] [--heartbeat-ms 100] [--election-timeout-ms 600]
 
 #include <pthread.h>
 #include <signal.h>
@@ -20,7 +22,9 @@ int main(int argc, char** argv) {
                      "                 [--segment-bytes N] [--index-interval N] [--flush-every N]\n"
                      "                 [--retention-bytes N] [--retention-ms N] [--retention-check-ms N]\n"
                      "                 [--min-insync N] [--ack-timeout-ms N] [--replica-lag-ms N]\n"
-                     "                 [--leader HOST:PORT]\n";
+                     "                 [--leader HOST:PORT]\n"
+                     "                 [--peers ID@HOST:PORT,...] [--advertised-host H] [--heartbeat-ms N]\n"
+                     "                 [--election-timeout-ms N]\n";
         return 0;
     }
 
@@ -50,6 +54,32 @@ int main(int argc, char** argv) {
         cfg.leaderPort = static_cast<uint16_t>(std::stoi(leader.substr(colon + 1)));
     }
 
+    cfg.advertisedHost = args.get("advertised-host", cfg.host == "0.0.0.0" ? "127.0.0.1" : cfg.host);
+    cfg.heartbeatMs = args.getInt("heartbeat-ms", 100);
+    cfg.electionTimeoutMs = args.getInt("election-timeout-ms", 600);
+    if (args.has("peers")) {
+        if (args.has("leader")) {
+            std::cerr << "use either --leader or --peers\n";
+            return 2;
+        }
+        std::string list = args.get("peers");
+        size_t pos = 0;
+        while (pos <= list.size()) {
+            const size_t comma = list.find(',', pos);
+            const std::string item = list.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+            const auto at = item.find('@');
+            const auto colon = item.rfind(':');
+            if (at == std::string::npos || colon == std::string::npos || colon < at) {
+                std::cerr << "--peers entries must be ID@HOST:PORT\n";
+                return 2;
+            }
+            cfg.peers.push_back({static_cast<uint32_t>(std::stoul(item.substr(0, at))), item.substr(at + 1, colon - at - 1),
+                                 static_cast<uint16_t>(std::stoi(item.substr(colon + 1)))});
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+    }
+
     // Block SIGINT/SIGTERM in every thread, then wait for them synchronously below.
     sigset_t sigs;
     sigemptyset(&sigs);
@@ -63,8 +93,9 @@ int main(int argc, char** argv) {
         broker.start();
         std::cout << "Kestrel broker listening on " << cfg.host << ":" << broker.port()
                   << " (broker id " << cfg.brokerId << ", data dir " << cfg.dataDir.string() << ", "
-                  << (cfg.isFollower() ? "follower of " + cfg.leaderHost + ":" + std::to_string(cfg.leaderPort)
-                                       : std::string("leader"))
+                  << (cfg.clustered() ? "clustered, " + std::to_string(cfg.peers.size()) + " peers, automatic election"
+                      : cfg.isFollower() ? "follower of " + cfg.leaderHost + ":" + std::to_string(cfg.leaderPort)
+                                         : std::string("leader"))
                   << ")" << std::endl;
 
         int sig = 0;

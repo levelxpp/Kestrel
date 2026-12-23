@@ -99,6 +99,14 @@ std::vector<Partition*> LogManager::allPartitions() const {
     return out;
 }
 
+void LogManager::setFollowerMode(bool follower) {
+    std::unique_lock lock(mu_);
+    cfg_.followerMode = follower;
+    for (auto& [name, parts] : topics_) {
+        for (auto& p : parts) p->setFollowerMode(follower);
+    }
+}
+
 void LogManager::flushAll() {
     std::shared_lock lock(mu_);
     for (auto& [name, parts] : topics_) {

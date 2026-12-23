@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -61,13 +62,34 @@ public:
     void recordReplicaFetch(uint32_t replicaId, uint64_t fetchOffset, int64_t nowMs);
     size_t inSyncReplicaCount(int64_t nowMs) const;  // includes the leader itself
     uint64_t highWatermark(int64_t nowMs) const;
-    // Blocks until HW >= target (acks=all). Returns false on timeout.
-    bool waitForHighWatermark(uint64_t target, int64_t timeoutMs);
+    // Blocks until HW >= target (acks=all). Returns false on timeout, or as soon as
+    // `keepWaiting` returns false (broker shutting down, or no longer the leader).
+    bool waitForHighWatermark(uint64_t target, int64_t timeoutMs,
+                              const std::function<bool()>& keepWaiting = nullptr);
     // Follower side: adopt the leader's high watermark.
     void setLeaderHighWatermark(uint64_t hw);
     // Follower side: drop all local data and restart the log at `offset` (leader deleted
     // data we never fetched, so we cannot continue from our current end).
     void resetTo(uint64_t offset);
+    // Drops records with offset >= `offset` (divergent tail after a leader change).
+    // Returns the number of records removed.
+    uint64_t truncateTo(uint64_t offset);
+
+    // ---- leader election support ----
+    // Switches between follower behaviour (HW dictated by the leader) and leader behaviour.
+    void setFollowerMode(bool follower);
+    // New leader: assume these replicas are in sync at `logEnd` until they fetch (Kafka-style),
+    // so the HW does not jump ahead of what they have, and no dead replica is waited for.
+    void seedReplicas(const std::vector<uint32_t>& ids, uint64_t logEnd, int64_t nowMs);
+    uint64_t highWatermarkUnlocked() const;  // last computed HW, no refresh
+
+    // Leader-epoch cache: (epoch, first offset written in that epoch), persisted next to the log.
+    // Lets a returning ex-leader find where its log diverged from the new leader's.
+    using EpochEntry = std::pair<uint64_t, uint64_t>;
+    std::vector<EpochEntry> epochs() const;
+    void assignEpoch(uint64_t epoch);                   // leader: epoch starts at the current LEO
+    void replaceEpochs(std::vector<EpochEntry> entries);  // follower: adopt the leader's cache
+    uint64_t lastEpoch() const;                         // 0 = none
 
     // ---- retention ----
     // Deletes the oldest inactive segments while the partition is larger than retentionBytes
@@ -106,6 +128,8 @@ private:
     uint64_t leaderHw_ = 0;
     uint32_t unflushed_ = 0;
     uint64_t truncatedOnOpen_ = 0;
+    std::vector<EpochEntry> epochs_;
+    void persistEpochs() const;  // requires mu_
 };
 
 int64_t nowMillis();

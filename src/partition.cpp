@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <fstream>
 #include <iostream>
 
 #include "kestrel/protocol.h"
@@ -55,6 +56,103 @@ Partition::Partition(fs::path dir, PartitionConfig config) : dir_(std::move(dir)
     // Without replicas everything on disk is committed. A restarted follower starts at 0 and
     // learns the real HW from the leader on its first fetch.
     hw_ = cfg_.followerMode ? 0 : segments_.back()->nextOffset();
+
+    std::ifstream in(dir_ / "leader-epochs");
+    uint64_t e = 0, start = 0;
+    while (in >> e >> start) epochs_.emplace_back(e, start);
+}
+
+void Partition::persistEpochs() const {
+    const fs::path tmp = dir_ / "leader-epochs.tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        for (const auto& [e, s] : epochs_) out << e << " " << s << "\n";
+    }
+    fs::rename(tmp, dir_ / "leader-epochs");
+}
+
+std::vector<Partition::EpochEntry> Partition::epochs() const {
+    std::lock_guard lock(mu_);
+    return epochs_;
+}
+
+uint64_t Partition::lastEpoch() const {
+    std::lock_guard lock(mu_);
+    return epochs_.empty() ? 0 : epochs_.back().first;
+}
+
+void Partition::assignEpoch(uint64_t epoch) {
+    std::lock_guard lock(mu_);
+    if (!epochs_.empty() && epochs_.back().first >= epoch) return;
+    const uint64_t leo = segments_.back()->nextOffset();
+    // An earlier epoch that wrote nothing is superseded by this one.
+    while (!epochs_.empty() && epochs_.back().second >= leo) epochs_.pop_back();
+    epochs_.emplace_back(epoch, leo);
+    persistEpochs();
+}
+
+void Partition::replaceEpochs(std::vector<EpochEntry> entries) {
+    std::lock_guard lock(mu_);
+    const uint64_t leo = segments_.back()->nextOffset();
+    // Keep only epochs that start inside our log (later ones will be learned when we get there,
+    // and a later sync refreshes the cache).
+    while (entries.size() > 1 && entries.back().second > leo) entries.pop_back();
+    epochs_ = std::move(entries);
+    persistEpochs();
+}
+
+void Partition::setFollowerMode(bool follower) {
+    std::lock_guard lock(mu_);
+    if (cfg_.followerMode == follower) return;
+    if (follower) {
+        leaderHw_ = hw_;
+        replicas_.clear();
+    }
+    cfg_.followerMode = follower;
+    refreshHighWatermark(nowMillis());
+}
+
+void Partition::seedReplicas(const std::vector<uint32_t>& ids, uint64_t logEnd, int64_t nowMs) {
+    std::lock_guard lock(mu_);
+    replicas_.clear();
+    const uint64_t leo = segments_.back()->nextOffset();
+    for (uint32_t id : ids) {
+        ReplicaState r;
+        r.logEnd = std::min(logEnd, leo);
+        r.leaderEndAtLastFetch = 0;
+        r.lastCaughtUpMs = nowMs;
+        replicas_[id] = r;
+    }
+    refreshHighWatermark(nowMs);
+}
+
+uint64_t Partition::highWatermarkUnlocked() const {
+    std::lock_guard lock(mu_);
+    return hw_;
+}
+
+uint64_t Partition::truncateTo(uint64_t offset) {
+    std::lock_guard lock(mu_);
+    const uint64_t leo = segments_.back()->nextOffset();
+    if (offset >= leo) return 0;
+    if (offset < segments_.front()->baseOffset()) {
+        for (auto& seg : segments_) seg->removeFiles();
+        segments_.clear();
+        segments_.push_back(std::make_shared<Segment>(dir_, offset, cfg_.indexIntervalBytes, true));
+    } else {
+        while (segments_.size() > 1 && segments_.back()->baseOffset() >= offset) {
+            if (segments_.back()->baseOffset() == offset && segments_.size() == 1) break;
+            segments_.back()->removeFiles();
+            segments_.pop_back();
+        }
+        segments_.back()->truncateTo(offset);
+    }
+    while (!epochs_.empty() && epochs_.back().second > offset) epochs_.pop_back();
+    persistEpochs();
+    if (cfg_.followerMode) leaderHw_ = std::min(leaderHw_, offset);
+    hw_ = std::min(hw_, offset);
+    unflushed_ = 0;
+    return leo - offset;
 }
 
 void Partition::rollIfNeeded() {
@@ -185,7 +283,7 @@ uint64_t Partition::highWatermark(int64_t nowMs) const {
     return hw_;
 }
 
-bool Partition::waitForHighWatermark(uint64_t target, int64_t timeoutMs) {
+bool Partition::waitForHighWatermark(uint64_t target, int64_t timeoutMs, const std::function<bool()>& keepWaiting) {
     std::unique_lock lock(mu_);
     const int64_t deadline = nowMillis() + timeoutMs;
     while (true) {
@@ -195,6 +293,7 @@ bool Partition::waitForHighWatermark(uint64_t target, int64_t timeoutMs) {
         refreshHighWatermark(now);
         if (hw_ >= target) return true;
         if (now >= deadline) return false;
+        if (keepWaiting && !keepWaiting()) return false;
         hwChanged_.wait_for(lock, std::chrono::milliseconds(std::min<int64_t>(deadline - now, 50)));
     }
 }

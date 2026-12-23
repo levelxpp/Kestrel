@@ -28,6 +28,8 @@ public:
     // Every partition, e.g. for retention sweeps. Pointers stay valid (topics are never deleted).
     std::vector<Partition*> allPartitions() const;
     void flushAll();
+    // Leader election: switch every partition (and partitions created later) to follower/leader mode.
+    void setFollowerMode(bool follower);
 
     const std::filesystem::path& dataDir() const { return dataDir_; }
 

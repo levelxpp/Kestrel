@@ -9,9 +9,13 @@ std::vector<TestCase>& testRegistry() {
     return tests;
 }
 
-int main() {
+#include <cstring>
+
+int main(int argc, char** argv) {
     int passed = 0, failed = 0;
+    const char* filter = argc > 1 ? argv[1] : nullptr;  // run only tests whose name contains this
     for (const auto& t : testRegistry()) {
+        if (filter && !std::strstr(t.name, filter)) continue;
         const auto start = std::chrono::steady_clock::now();
         try {
             t.fn();
